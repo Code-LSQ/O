@@ -611,7 +611,7 @@ class SettingsDialog(QDialog):
 
         # 环境变量
         self.temp_paths_edit = QTextEdit()
-        self.temp_paths_edit.setToolTip(tr("KEY=VALUE 或文件夹路径，每行一个"))
+        self.temp_paths_edit.setToolTip(tr("KEY=VALUE 或文件夹路径，每行一个；路径中含 * 表示单层通配，只匹配一层子目录"))
         self.temp_paths_edit.setStyleSheet("background: #dddddd")
         Temp_Path = self.config.get("Launch.Runtime.Temp_Path", [])
         self.temp_paths_edit.setPlainText("\n".join(Temp_Path))

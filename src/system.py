@@ -1,5 +1,6 @@
 """跨平台适配模块，谨慎导入本地模块"""
 import os
+import re
 import sys
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ from functools import lru_cache
 from datetime import datetime
 
 from PySide6.QtWidgets import QFileIconProvider
-from PySide6.QtCore import QFileInfo
+from PySide6.QtCore import QFileInfo, QUrl
 from PySide6.QtGui import QPixmap, QImage, QIcon
 
 from src.api import APP_NAME, app_path, logger, icon_dir, Interpret, tr
@@ -181,9 +182,376 @@ if sys.platform == "win32":
             windll.user32.MessageBoxW(None, text + "\n\n" + path, path, 0x40010)
             logger.error(f"打开文件失败: {path}, 错误码 {result}")
 
-    # 需要能够与 Explorer 交互，之后看看怎么做
-    def explorer():
-        pass
+    class ExplorerGUID(Structure):
+        """COM 的 GUID，只用于 QueryInterface / QueryService 传参，故不实现字符串解析"""
+        _fields_ = [
+            ("Data1", c_uint32),
+            ("Data2", c_uint16),
+            ("Data3", c_uint16),
+            ("Data4", c_byte * 8),
+        ]
+
+    def explorerGuid(data1, data2, data3, *data4):
+        """按散开的字节构造 ExplorerGUID，省去手写 8 字节数组"""
+        guid = ExplorerGUID(data1, data2, data3)
+        for i, value in enumerate(data4):
+            guid.Data4[i] = value
+        return guid
+
+    CLSID_SHELL_WINDOWS = explorerGuid(
+        0x9BA05972, 0xF6A8, 0x11CF,
+        0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39)
+    IID_SHELL_WINDOWS = explorerGuid(
+        0x85CB6900, 0x4D95, 0x11CF,
+        0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85)
+    IID_WEB_BROWSER2 = explorerGuid(
+        0xD30C1661, 0xCDAF, 0x11D0,
+        0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E)
+    IID_IDISPATCH = explorerGuid(
+        0x00020400, 0x0000, 0x0000,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+    # GetIDsOfNames 与 Invoke 的 riid 参数保留未用，传全零的 IID_NULL
+    IID_NULL = explorerGuid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    # vtable 槽位。COM 接口的方法在 MIDL 里按字母序排列，不能靠接口文档的列出顺序推算。
+    # 写错不会报错，只会调到隔壁方法 —— 轻则莫名失败，重则触发副作用（例如误调 IShellBrowser
+    # 的菜单/导航方法会让资源管理器真的打开窗口）甚至访问冲突崩溃。故这里只保留取值明确、
+    # 且在真实环境验证过的槽位，其余一律改用带文档的 dispinterface（见 explorerFolder）。
+    # 下面是 IUnknown / IDispatch 的标准固定槽位，由 COM 规范规定，不随 Windows 版本变动。
+    VT_UNKNOWN_QUERY_INTERFACE = 0
+    VT_UNKNOWN_RELEASE = 2
+    VT_DISPATCH_GET_IDS_OF_NAMES = 5
+    VT_DISPATCH_INVOKE = 6
+    VT_SHELL_WINDOWS_COUNT = 7             # IShellWindows::get_Count
+    VT_SHELL_WINDOWS_ITEM = 8              # IShellWindows::Item
+
+    # IWebBrowser2 的槽位一律不要猜，全部走名字（见 dispatchValue）。
+    LOCALE_USER_DEFAULT = 0x400
+    DISPATCH_PROPERTYGET = 0x2
+    VT_I4 = 3
+    VT_BSTR = 8
+    VT_I8 = 20
+
+    # 资源管理器的窗口类名，用于按窗口链判断「这个句柄属不属于资源管理器」。CabinetWClass 是 Win7+ 主窗口，ExploreWClass 是更早的版本，ShellTabWindowClass 是 Win11 标签页 —— 标签页窗口的句柄与顶层框架不同，必须一并承认，否则上溯会中途断掉。
+    EXPLORER_CLASSES = ("CabinetWClass", "ExploreWClass", "ShellTabWindowClass")
+
+    # GetWindow 的取值，用于在上溯时补足 GetParent 查不到的归属关系（见 explorerRootWindow）
+    GW_OWNER = 4
+
+
+    class Variant(Structure):
+        """COM 的 VARIANT，此处只用得上 VT_I4 (入参) 与 VT_BSTR / VT_I8 (出参)。
+
+        必须是 16 字节：x64 下为 vt(2) + 3 个保留字(6) + 联合体(8)。曾误加一个 padding 字段
+        凑成 24 字节，Item 会按错误偏移取索引，拿到野指针后解引用，表现为整个进程访问冲突
+        崩溃且来不及写任何日志。
+        """
+        _fields_ = [
+            ("vt", c_uint16),
+            ("reserved1", c_uint16),
+            ("reserved2", c_uint16),
+            ("reserved3", c_uint16),
+            ("value", c_void_p),
+        ]
+
+    # 布局写错时立刻抛异常并留下日志，否则很难排查
+    if sizeof(Variant) != 16:   # pragma: no cover - 仅在 ctypes 布局被改坏时触发
+        raise RuntimeError(f"Variant 布局错误，期望 16 字节，实际 {sizeof(Variant)} 字节")
+
+    class DispParams(Structure):
+        """COM 的 DISPPARAMS。取属性时四个字段全为空/零 —— 无参数、无命名参数。
+
+        这里显式声明而不直接传空指针：结构体布局由 ctypes 计算，比手写字节数组可靠。
+        """
+        _fields_ = [
+            ("args", c_void_p),
+            ("names", c_void_p),
+            ("argCount", c_uint32),
+            ("nameCount", c_uint32),
+        ]
+
+    def comMethod(ptr, index, restype, *argtypes):
+        """按 vtable 槽位取出方法并声明原型。指针一律用 c_void_p 承载，不做类型化封装。
+
+        返回值一律用 c_int 而非 HRESULT 接收：ctypes 对 HRESULT 有特殊处理，非 0 会直接抛
+        OSError，而这里多数调用属于「探测」性质，失败是预期内的分支，需要拿到错误码自行判断。
+        """
+        table = cast(cast(ptr, POINTER(c_void_p)).contents, POINTER(c_void_p))
+        return cast(table[index], WINFUNCTYPE(c_int, c_void_p, *argtypes))
+
+    def comRelease(ptr):
+        """释放 COM 接口指针，ptr 为空时忽略"""
+        if ptr:
+            table = cast(cast(ptr, POINTER(c_void_p)).contents, POINTER(c_void_p))
+            cast(table[VT_UNKNOWN_RELEASE], WINFUNCTYPE(c_ulong, c_void_p))(ptr)
+
+    def comQueryInterface(ptr, iid):
+        """QueryInterface，成功返回接口指针，失败返回 None"""
+        out = c_void_p()
+        result = comMethod(ptr, VT_UNKNOWN_QUERY_INTERFACE, c_int,
+                           POINTER(ExplorerGUID), POINTER(c_void_p))(
+            ptr, byref(iid), byref(out))
+        return out if result == 0 and out else None
+
+    def dispatchValue(obj, name):
+        """经 IDispatch 按「名字」取一个属性值，取不到返回 None。
+
+        这是本模块访问 Shell COM 对象的唯一取值方式。不再按 vtable 槽位取 —— 实测 IWebBrowser2
+        的槽位 12 返回 S_OK 却是空值，按 _VtblGap 推算的 get_HWND(30) 更是取回了内存指针，
+        说明槽位号无从推算。而 IWebBrowser2 是有文档的 dispinterface，按名字取值完全不依赖槽位，
+        且 GetIDsOfNames / Invoke 的槽位由 COM 规范固定，不会随 Windows 版本漂移。
+
+        每次调用都重新查一次 dispid（跨进程调用各几十微秒，相对于菜单操作可忽略），
+        不做缓存，避免引入跨进程失效的状态。
+        """
+        dispatch = comQueryInterface(obj, IID_IDISPATCH)
+        if not dispatch:
+            logger.warning(f"取 IDispatch 失败: {name}")
+            return None
+        try:
+            # GetIDsOfNames 的第二个参数是 LPOLESTR*，即 wchar_t** —— 「字符串指针的数组」。
+            # 直接传 wchar_t* 的地址会让服务端把字符串首字符当成指针解引用，触发访问违规。
+            wide = c_wchar_p(name)
+            names = (c_wchar_p * 1)(wide)
+            dispid = c_int()
+            if comMethod(dispatch, VT_DISPATCH_GET_IDS_OF_NAMES, c_int,
+                         POINTER(ExplorerGUID), POINTER(c_wchar_p), c_uint32, c_uint32,
+                         POINTER(c_int))(
+                    dispatch, byref(IID_NULL), cast(names, POINTER(c_wchar_p)),
+                    1, LOCALE_USER_DEFAULT, byref(dispid)) != 0:
+                logger.info(f"属性名未知: {name}")
+                return None
+
+            # 取属性不给参数；Invoke 的最后一个参数用于接收异常信息，不需要
+            result = Variant()
+            params = DispParams()
+            if comMethod(dispatch, VT_DISPATCH_INVOKE, c_int, c_int, POINTER(ExplorerGUID),
+                         c_uint32, c_uint16, POINTER(DispParams), POINTER(Variant),
+                         c_void_p, POINTER(c_uint16))(
+                    dispatch, dispid, byref(IID_NULL), LOCALE_USER_DEFAULT,
+                    DISPATCH_PROPERTYGET, byref(params), byref(result),
+                    None, None) != 0:
+                logger.info(f"取属性失败: {name}")
+                return None
+
+            try:
+                if result.vt == VT_BSTR and result.value:
+                    return cast(result.value, c_wchar_p).value
+                if result.vt == VT_I8:
+                    # VT_I8 在 x64 下直接放在联合体里。HWND 就是这么取到的 ——
+                    # 实测值是干净的 0x209A6，而按槽位推算取回的是 42 位内存指针。
+                    return int(result.value or 0)
+                if result.vt == VT_I4:
+                    return int(result.value or 0) & 0xFFFFFFFF
+                return None
+            finally:
+                # BSTR / IDispatch 都要还回去，否则每次调用都漏一份
+                if result.vt in (VT_BSTR, 9) and result.value:
+                    windll.oleaut32.VariantClear(byref(result))
+        finally:
+            comRelease(dispatch)
+
+    def windowClass(hwnd):
+        """取窗口类名，失败返回空串"""
+        buf = (c_wchar * 256)()
+        windll.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+
+    def windowText(hwnd):
+        """取窗口标题，失败返回空串"""
+        buf = (c_wchar * 512)()
+        windll.user32.GetWindowTextW(hwnd, buf, 512)
+        return buf.value
+
+    def activeTabName(root):
+        """从资源管理器顶层窗口的标题里解析出当前活动标签的文件夹名，取不到返回空串。
+
+        活动标签没有专门的 API，但窗口标题的首段就是它的文件夹名：
+            'Temp - 文件资源管理器'                  -> Temp
+            'Temp 和 1 个其他选项卡 - 文件资源管理器'  -> Temp
+        非标签页的普通窗口也是这个形态，故这条规则对两种情况都成立。
+        """
+        title = windowText(root)
+        if not title:
+            return ""
+        # 去掉 ' - 文件资源管理器' 后缀与 ' 和 N 个其他选项卡' 中段，剩下的首段即活动文件夹名
+        head = re.split(r"\s+-\s+|\s+和\s+\d+\s+个其他选项卡", title)[0].strip()
+        return head
+
+    def explorerRootWindow(hwnd):
+        """沿窗口链上溯，找到 hwnd 所属的资源管理器窗口；不属于则返回 None。
+
+        上溯同时用 GetParent 与 GW_OWNER：顶层窗口的 GetParent 返回 0，而标签页窗口的
+        归属关系记在 owner 上，只走 GetParent 会在标签页场景中途断掉。
+        """
+        current = hwnd
+        for _ in range(30):
+            if not current:
+                return None
+            if windowClass(current) in EXPLORER_CLASSES:
+                return current
+            parent = windll.user32.GetParent(current) or windll.user32.GetWindow(current, GW_OWNER)
+            if not parent or parent == current:
+                return None
+            current = parent
+        return None
+
+    def visibleExplorerWindows():
+        """枚举所有可见的顶层资源管理器窗口，返回句柄列表。
+
+        用 Win32 枚举而不是 ShellWindows：ShellWindows 里的项并不都对应可见顶层窗口
+        （Win11 标签页会额外产生若干不可见的「库」窗口，它们与可见窗口同 PID 且标题相同），
+        只按集合顺序取会取到用户看不见的窗口的目录，故必须按可见性过滤。
+        """
+        found = []
+
+        @WINFUNCTYPE(c_int, c_void_p, c_void_p)
+        def collect(hwnd, _):
+            if windll.user32.IsWindowVisible(hwnd) and windowClass(hwnd) in EXPLORER_CLASSES:
+                found.append(hwnd)
+            return 1
+
+        windll.user32.EnumWindows(collect, None)
+        return found
+
+    def pickByRoot(candidates, root):
+        """从属于 root 这个框架窗口的候选中挑出用户正看着的那一个，没有则返回 None。
+
+        多标签页时 ShellWindows 为每个标签各给一项，但它们共用同一个顶层窗口句柄，
+        按句柄匹配必然落到同一组里，直接取第一个就会永远返回第一个标签的目录，故必须再按名字区分：
+        每个标签的 LocationName 是各自的文件夹名，而框架窗口的标题首段就是活动标签的文件夹名
+        （见 activeTabName），两者对上即为当前标签。
+
+        名字比较放宽为前缀包含而非相等：标题受 30 字符截断，长文件夹名会与 LocationName 不全等。
+        """
+        sameRoot = [c for c in candidates if c["root"] == root]
+        if not sameRoot:
+            return None
+        if len(sameRoot) == 1:
+            return sameRoot[0]
+
+        active = activeTabName(root)
+        if active:
+            for candidate in sameRoot:
+                name = candidate["name"]
+                if name and (name == active or active.startswith(name) or name.startswith(active)):
+                    return candidate
+            # 名字对不上（标题被截断或本地化差异）时退回第一个，至少仍是这个框架下的目录
+            logger.warning(
+                f"同一窗口的 {len(sameRoot)} 个标签均未匹配到活动标签 {active!r}，取第一个")
+
+        return sameRoot[0]
+
+    def explorerFolder():
+        """取 Windows 文件资源管理器当前所在文件夹，取不到返回 None。
+
+        走 IShellWindows -> Item -> IWebBrowser2 的 LocationURL，拿到形如
+        file:///C:/Li/Temp 的 URL 再转成本地路径。全程经 IDispatch 按名字取值。
+
+        不用 IShellBrowser::QueryActiveShellView + IFolderView2::GetFolder 那条更「正统」的链路：
+        它要一串手算的 vtable 槽位，而这些槽位随 Windows 版本变动，且相邻槽位是 BrowseObject /
+        SetMenuSB 等会真正操作资源管理器的方法，算错就静默产生副作用（表现为凭空多开出几个文件夹）。
+
+        选窗口的顺序（本函数最要紧的部分，直接决定多窗口时取到哪个目录）：
+          1. 前台窗口若属于资源管理器，用它 —— 用户刚操作过，意图最明确。
+          2. 否则退化为可见资源管理器窗口，并按活动标签消歧（见 pickByRoot）。
+        不采用「取第一个能拿到目录的窗口」那种碰运气策略：调用方是 O 的菜单，触发时前台往往是
+        O 自己或调用它的程序，碰运气会在多窗口下静默取错目录。
+
+        任何一步失败都返回 None 并记日志，不向上抛异常 —— 调用方（如打开终端）不应因取不到目录而失败。
+        """
+        shell_windows = None
+        try:
+            # O 自己可能没初始化过 COM，这里代它初始化；失败一般意味着此前已初始化过，可继续
+            windll.ole32.CoInitialize(None)
+
+            shell_windows = c_void_p()
+            result = windll.ole32.CoCreateInstance(
+                byref(CLSID_SHELL_WINDOWS), None, 0x17,   # 0x17 = CLSCTX_ALL
+                byref(IID_SHELL_WINDOWS), byref(shell_windows))
+            if result != 0 or not shell_windows:
+                logger.warning(f"获取资源管理器目录失败，无法创建 ShellWindows: {result}")
+                return None
+
+            count = c_int()
+            comMethod(shell_windows, VT_SHELL_WINDOWS_COUNT, c_int, POINTER(c_int))(
+                shell_windows, byref(count))
+
+            # 前台窗口上溯到资源管理器根窗口；不是资源管理器则为 None
+            foregroundRoot = explorerRootWindow(windll.user32.GetForegroundWindow())
+            item = comMethod(shell_windows, VT_SHELL_WINDOWS_ITEM, c_int,
+                             POINTER(Variant), POINTER(c_void_p))
+
+            # 收集集合里所有能取到目录的项及其 HWND，再按窗口优先级挑选。
+            # 之所以先全收集而不是边遍历边返回：集合顺序与窗口的可见性/前后台无关，
+            # 顺序返回等于碰运气。
+            candidates = []
+            for index in range(count.value):
+                window = c_void_p()
+                variant = Variant()
+                variant.vt = VT_I4
+                variant.value = index
+                if item(shell_windows, byref(variant), byref(window)) != 0 or not window:
+                    continue
+                try:
+                    browser = comQueryInterface(window, IID_WEB_BROWSER2)
+                    if not browser:
+                        continue
+                    try:
+                        url = dispatchValue(browser, "LocationURL")
+                        if not url:
+                            continue
+                        # LocationURL 给出的是 file:///C:/Li/Temp 形式，中文与空格会按百分号编码，
+                        # 交给 QUrl 解码比手写 unquote 可靠（它同时处理盘符与 UNC 两种形式）
+                        path = QUrl(url).toLocalFile()
+                        if not path:
+                            continue
+                        handle = dispatchValue(browser, "HWND")
+                        # 该视图自身的窗口也要上溯：ShellWindows 给的多半是标签页/视图句柄，
+                        # 与顶层框架句柄不同，不归一化就无法与前台窗口比对。
+                        root = explorerRootWindow(handle) if handle else None
+                        candidates.append({
+                            "path": path,
+                            # 供 pickByRoot 区分同框架下的标签：各标签共用句柄，只有目录名不同
+                            "name": dispatchValue(browser, "LocationName") or "",
+                            "handle": handle or 0,
+                            "root": root or 0,
+                            "visible": bool(root and windll.user32.IsWindowVisible(root)),
+                        })
+                    finally:
+                        comRelease(browser)
+                finally:
+                    comRelease(window)
+
+            if not candidates:
+                logger.info("未能从任何资源管理器窗口取到当前目录")
+                return None
+
+            # 1. 前台资源管理器（按其根窗口匹配，兼容标签页）
+            if foregroundRoot:
+                picked = pickByRoot(candidates, foregroundRoot)
+                if picked:
+                    return picked["path"]
+                # 根窗口对不上时退回直比句柄，兼容上溯列不出类名的少数情况
+                for item_ in candidates:
+                    if item_["handle"] == foregroundRoot:
+                        return item_["path"]
+
+            # 2. 退化：取第一个可见窗口的目录，同框架的多个标签仍需 pickByRoot 挑出活动标签
+            for item_ in candidates:
+                if item_["visible"]:
+                    picked = pickByRoot(candidates, item_["root"]) if item_["root"] else item_
+                    logger.info(f"前台不是资源管理器，改用可见资源管理器窗口的目录: {picked['path']}")
+                    return picked["path"]
+
+            # 3. 再退化：没有可见窗口（如仅剩桌面）时用第一个能拿到目录的
+            logger.info(f"无可见资源管理器窗口，改用 {candidates[0]['path']}")
+            return candidates[0]["path"]
+        except Exception:
+            logger.exception("获取资源管理器当前目录失败")
+            return None
+        finally:
+            comRelease(shell_windows)
 
     def activateWindow(name):
         windll.user32.SetForegroundWindow(int(name))
@@ -328,7 +696,7 @@ if sys.platform == "win32":
         logger.info(f"右键菜单已{'注册' if enabled else '移除'}")
         return True
 
-    class GUID(Structure):
+    class IconGUID(Structure):
         _fields_ = [
             ("Data1", c_uint32),
             ("Data2", c_uint16),
@@ -363,7 +731,7 @@ if sys.platform == "win32":
     SHIL_JUMBO = 0x4
     SHGFI_SYSICONINDEX = 0x4000
 
-    IID_IImageList = GUID(
+    IID_IImageList = IconGUID(
         0x46EB5926, 0x582E, 0x4017,
         (0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50)
     )
@@ -408,7 +776,7 @@ if sys.platform == "win32":
         """从系统图片列表中获取指定索引的高分辨率图标"""
         ppv = c_void_p()
         SHGetImageList = windll.shell32.SHGetImageList
-        SHGetImageList.argtypes = [c_int, POINTER(GUID), POINTER(c_void_p)]
+        SHGetImageList.argtypes = [c_int, POINTER(IconGUID), POINTER(c_void_p)]
         SHGetImageList.restype = HRESULT
         hr = SHGetImageList(SHIL_JUMBO, byref(IID_IImageList), byref(ppv))
         if hr != 0 or not ppv:
@@ -556,6 +924,10 @@ elif sys.platform == "linux":
         # Linux 下 Qt 的 activateWindow() 已足够，无需原生调用；
         # Wayland 上没有任何 API 能让应用未经用户交互强制抢焦点，故留空
         pass
+
+    def explorerFolder():
+        """非 Windows 暂不实现文件管理器目录获取，恒返回 None（各发行版文件管理器接口不统一）"""
+        return None
 
     def isKeyDown(vk: int) -> bool:
         """查询虚拟键码是否处于物理按下状态（非 Windows 恒返回 False）"""
@@ -718,6 +1090,10 @@ elif sys.platform == "darwin":
     def isKeyDown(vk: int) -> bool:
         """查询虚拟键码是否处于物理按下状态（非 Windows 恒返回 False）"""
         return False
+
+    def explorerFolder():
+        """非 Windows 暂不实现文件管理器目录获取，恒返回 None（各发行版文件管理器接口不统一）"""
+        return None
 
     def setAutoStart(enabled: bool) -> bool:
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"com.{APP_NAME.lower()}.plist"

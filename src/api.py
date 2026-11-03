@@ -578,6 +578,52 @@ class RuntimeManager:
             else:
                 self.Temp_Path.append(item)
 
+    def expandPaths(self, raw: str) -> list:
+        """把一行配置展开成实际要注入 PATH 的目录列表
+
+        支持单层通配：行内最多一个 * ，只匹配该位置的一层直接子目录，且只收目录不收文件。
+        不做格式校验，出现两个及以上 * 时整行跳过并记录日志。
+        返回的始终是真实存在的目录路径，不含 * 本身，这样 inject() 记录旧注入项时才能
+        按路径比对干净地移除，否则 PATH 里会残留上一轮的幽灵项。
+        """
+        if "*" not in raw:
+            return [raw]
+
+        if raw.count("*") > 1:
+            logger.warning(f"环境变量路径含多个通配符，已跳过 - {raw}")
+            return []
+
+        # * 切分基准目录与后续相对片段，例如 C:\Tools\*\bin 得到 base 与 bin
+        base, _, tail = raw.partition("*")
+        suffix = tail.strip(os.sep)
+        # 末尾的分隔符不影响基准目录本身，去掉以便 isdir 判断
+        base = base.rstrip(os.sep)
+        # C:\ 这类盘根被 rstrip 剥成 C: ，而 C: 在 Windows 上指当前目录而非盘根，需还原
+        if base.endswith(":"):
+            base += os.sep
+
+        # 基准目录省略或不存在（含 * 位于行首的写法）时没有可展开的依据
+        if not base or not os.path.isdir(base):
+            logger.info(f"环境变量通配路径的基准目录不存在，已跳过 - {raw}")
+            return []
+
+        result = []
+        try:
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    path = os.path.join(entry.path, suffix) if suffix else entry.path
+                    if os.path.isdir(path):
+                        result.append(path)
+        except OSError:
+            logger.exception(f"环境变量通配路径展开失败 - {raw}")
+            return []
+
+        if not result:
+            logger.info(f"环境变量通配路径未匹配到任何子目录 - {raw}")
+        return sorted(result)
+
     def inject(self):
         """全局注入运行时环境变量到 os.environ"""
         # 先清理上次注入的 key
@@ -606,8 +652,12 @@ class RuntimeManager:
                 path_list.append(java_dir)
 
         for p in self.Temp_Path:
-            if p and os.path.isdir(p):
-                path_list.append(p)
+            if not p:
+                continue
+            # 含 * 的行展开成若干真实目录，再逐条走存在性检查
+            for path in self.expandPaths(p):
+                if os.path.isdir(path):
+                    path_list.append(path)
 
         # 源码模式下向 PATHEXT 追加 .PY ，让 cmd、PowerShell 把 o 解析到 o.py
         if Interpret and sys.platform == "win32":

@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, QSize, Signal, Slot, QEvent, QTimer, QPoint, QMim
 
 from src.api import AUTHOR, APP_NAME, EXTENSION, logger, theme_dir, user_dir, logo_ico, logo_png, logo_icn, convertPath, getFilePath, filePathWidget, Translator, tr, restartApplication, showFile, dialogBox, messageBox, service, inputDialog, log_file, env, fetchWebTitle, fetchWebIcon, Interpret, OSign, runAsync, app_path
 from src.config import SettingsDialog, getConfig
-from src.system import openFile, SYSTEM_ACT, getFileIcon, activateWindow, isAdmin, runAdmin, Terminal, runTerminal, openTerminal
+from src.system import openFile, SYSTEM_ACT, getFileIcon, activateWindow, isAdmin, runAdmin, Terminal, runTerminal, openTerminal, explorerFolder
 from src.plugin import getPluginManager, pluginActionMenu
 from src.core.input import GlobalHotkeyListener, KeyCaptureFilter, copyWait
 from src.core.timer import TimerManager
@@ -850,8 +850,8 @@ class MainWindow(WindowControl, QMainWindow):
         self.editor = None
         self.config = getConfig()
         self._tools = getConfig().get("Launch.tools", {})
-        self._path_mode = getConfig().get("Launch.path_mode", "absolute")
         self._on_top = getConfig().get("Launch.on_top", False)
+        self._path_mode = getConfig().get("Launch.path_mode", "absolute")
         self.setStatusBar(None)
         self.system_tray = SystemTray(self, self.app)
         Translator().setLanguage(self.config.get("language", "简体中文"))
@@ -860,6 +860,7 @@ class MainWindow(WindowControl, QMainWindow):
         self._plugin_shortcuts = []
         self._service_processes = []
         self.setAcceptDrops(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._setupUI()
         self.applyTheme()
         self.system_tray.initTray()
@@ -1914,7 +1915,10 @@ class MainWindow(WindowControl, QMainWindow):
         
         if path == "Terminal":
             cwd = tool.get("cwd", "")
-            openTerminal(cwd if cwd else os.path.expanduser("~"))
+            if not cwd:
+                # 未配置工作目录时跟随资源管理器当前文件夹，取不到再回落到用户主目录
+                cwd = explorerFolder() or os.path.expanduser("~")
+            openTerminal(cwd)
             return
         
         func_act = {
@@ -2199,15 +2203,11 @@ class MainWindow(WindowControl, QMainWindow):
         """接收全局快捷键（双击 Ctrl、Ctrl+L），显示/隐藏启动器"""
         if self.windowState() & Qt.WindowState.WindowMinimized:
             self.setWindowState(Qt.WindowState.WindowActive)
-            self.raise_()
-            self.activateWindow()
         elif self.isVisible():
             self.hide()
-        else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
-            activateWindow(self.winId())
+            return
+
+        self.show()
 
     def keyPressEvent(self, event):
         """键盘事件"""
