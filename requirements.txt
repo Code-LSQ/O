@@ -3,4 +3,4 @@ requests==2.34.0
 psutil==7.2.0
 pynput==1.8.2
 PySide6==6.10.0
-Nuitka==4.2
+Nuitka==4.4
