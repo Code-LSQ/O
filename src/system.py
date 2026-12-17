@@ -14,6 +14,20 @@ from PySide6.QtGui import QPixmap, QImage, QIcon
 
 from src.api import APP_NAME, app_path, logger, icon_dir, Interpret, tr
 
+# 系统目录保护名单：符号链接管理禁止操作这些目录下的路径，GUI 与提权子进程共用，Windows 用环境变量适配非标准安装，Linux/macOS 用固定标准路径。
+SYSTEM_DIRS = set()
+
+def isSystemPath(path: str) -> bool:
+    """判断路径是否落在受保护的系统目录内（先展开环境变量并转为绝对路径）。"""
+    normalized = os.path.normpath(os.path.abspath(os.path.expandvars(path)))
+    if sys.platform == "win32":
+        normalized = normalized.lower()
+    for protected in SYSTEM_DIRS:
+        if normalized == protected or normalized.startswith(protected + os.sep):
+            return True
+    return False
+
+
 if sys.platform == "win32":
     # 除插件外，只在这个代码块中使用 ctypes 和 winreg
     import base64
@@ -140,6 +154,12 @@ if sys.platform == "win32":
         "添加网络位置": "shell:::{D4480A50-BA28-11d1-8E75-00C04FA31A86}",
         "屏幕设置": "ms-settings:display",
         }
+
+    for name in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)",
+                 "CommonProgramFiles", "CommonProgramFiles(x86)", "ProgramData"):
+        value = os.environ.get(name)
+        if value:
+            SYSTEM_DIRS.add(os.path.normpath(value).lower())
 
     def openFile(path: str, cwd=None, args=None, mode=None, operation="open"):
         """打开文件或文件夹，不检查文件存在性。
@@ -562,26 +582,110 @@ if sys.platform == "win32":
         except AttributeError:
             return False
 
-    def runAdmin() -> bool:
-        """若当前非管理员，尝试提权并重启（Windows 使用 UAC）。提权成功后本进程会退出，不会返回；若失败则返回 False。"""
-        if isAdmin():
-            return True
+    class ShellExecuteInfo(Structure):
+        """ShellExecuteExW 的参数结构，字段顺序必须与头文件一致"""
+        _fields_ = [
+            ("cbSize", c_uint32),
+            ("fMask", c_uint32),
+            ("hwnd", c_void_p),
+            ("lpVerb", c_wchar_p),
+            ("lpFile", c_wchar_p),
+            ("lpParameters", c_wchar_p),
+            ("lpDirectory", c_wchar_p),
+            ("nShow", c_int),
+            ("hInstApp", c_void_p),
+            ("lpIDList", c_void_p),
+            ("lpClass", c_wchar_p),
+            ("hkeyClass", c_void_p),
+            ("dwHotKey", c_uint32),
+            ("hIcon", c_void_p),
+            ("hProcess", c_void_p),
+        ]
 
+    # 显式声明原型：句柄在 64 位下是指针，未声明 argtypes 时 ctypes 会按 32 位 int 处理
+    _shellExecuteEx = windll.shell32.ShellExecuteExW
+    _shellExecuteEx.argtypes = [POINTER(ShellExecuteInfo)]
+    _shellExecuteEx.restype = c_int
+    _waitProcess = windll.kernel32.WaitForSingleObject
+    _waitProcess.argtypes = [c_void_p, c_uint32]
+    _waitProcess.restype = c_uint32
+    _exitCode = windll.kernel32.GetExitCodeProcess
+    _exitCode.argtypes = [c_void_p, POINTER(c_uint32)]
+    _exitCode.restype = c_int
+    _closeHandle = windll.kernel32.CloseHandle
+    _closeHandle.argtypes = [c_void_p]
+    _closeHandle.restype = c_int
+    _terminateProcess = windll.kernel32.TerminateProcess
+    _terminateProcess.argtypes = [c_void_p, c_uint]
+    _terminateProcess.restype = c_int
+
+    ADMIN_TIMEOUT_MS = 30000   # 等待提权子进程的上限，避免子进程挂起后后台线程无限等待
+
+    def runAdmin(command: list, wait: bool = False) -> tuple:
+        """以管理员身份启动 command（UAC 提权），返回 (是否成功, 是否用户取消, 错误信息)。
+
+        command[0] 是可执行文件，其余元素作为参数，内部按 Windows 命令行规则拼成参数串。
+        wait 为 False 时只负责拉起进程，成功只表示进程已启动；为 True 时等待进程结束，
+        按退出码判断成败，子进程自身的错误由调用方通过结果文件读取。
+        服务管理子进程要一直运行到主程序退出，所以不能等它；
+        符号链接操作需要知道子进程里到底成功没有，所以必须等。
+
+        只提权一个子进程（o admin），O 自己保持普通权限，所以调用后主程序还能继续跑。
+
+        用户取消 UAC 属于预期行为，返回 (False, True, "")，不弹框、不记 error，
+        调用方据此放弃整个操作即可。"""
         try:
-            if Interpret:
-                params = subprocess.list2cmdline([app_path] + sys.argv[1:])
-                result = windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, None, 1)
-            else:
-                params = subprocess.list2cmdline(sys.argv[1:])
-                result = windll.shell32.ShellExecuteW(None, "runas", app_path, params, None, 1)
+            if not command:
+                return False, False, tr("提权启动失败")
+            target = command[0]
+            params = subprocess.list2cmdline(list(command[1:]))
+            if not wait:
+                result = windll.shell32.ShellExecuteW(None, "runas", target, params, None, 1)
+                if result > 32:
+                    return True, False, ""
+                if result == 5:
+                    return False, True, ""
+                logger.error(f"提权启动失败: {target}, 错误码 {result}")
+                return False, False, tr("提权启动失败") + f" ({result})"
 
-            if result > 32:
-                sys.exit(0)
-            else:
-                return False
+            info = ShellExecuteInfo()
+            info.cbSize = sizeof(ShellExecuteInfo)
+            # SEE_MASK_NOCLOSEPROCESS 拿进程句柄等待结束；SEE_MASK_NOASYNC 保证后台线程调用时也等到句柄可用
+            info.fMask = 0x40 | 0x100
+            info.lpVerb = "runas"
+            info.lpFile = target
+            info.lpParameters = params
+            info.nShow = 1
+            if not _shellExecuteEx(byref(info)):
+                error = windll.kernel32.GetLastError()
+                if error == 1223:   # ERROR_CANCELLED，用户取消 UAC
+                    return False, True, ""
+                logger.error(f"提权启动失败: {target}, 错误码 {error}")
+                return False, False, tr("提权启动失败") + f" ({error})"
+            if not info.hProcess:
+                logger.error(f"提权启动失败: {target}, 未取得进程句柄")
+                return False, False, tr("提权启动未取得进程句柄")
+            try:
+                wait_result = _waitProcess(info.hProcess, ADMIN_TIMEOUT_MS)
+                if wait_result == 0x102:   # WAIT_TIMEOUT
+                    logger.error(f"等待提权子进程超时: {target}")
+                    _terminateProcess(info.hProcess, 1)
+                    return False, False, tr("等待提权子进程超时")
+                if wait_result != 0:   # WAIT_OBJECT_0 之外的失败
+                    logger.error(f"等待提权子进程失败: {target}, 返回值 {wait_result}")
+                    return False, False, tr("等待提权子进程失败") + f" ({wait_result})"
+                code = c_uint32()
+                if not _exitCode(info.hProcess, byref(code)):
+                    logger.error(f"读取提权子进程退出码失败: {target}")
+                    return False, False, tr("读取提权子进程退出码失败")
+                if code.value != 0:
+                    return False, False, tr("提权子进程退出码") + f" {code.value}"
+                return True, False, ""
+            finally:
+                _closeHandle(info.hProcess)
         except Exception:
-            logger.exception("提权失败")
-            return False
+            logger.exception("提权启动失败")
+            return False, False, tr("提权启动失败")
 
     def stdConsole(mode=False):
         if mode:
@@ -873,6 +977,7 @@ if sys.platform == "win32":
 
 
 elif sys.platform == "linux":
+    import shlex
 
     Terminal = {
         "": "",
@@ -896,6 +1001,10 @@ elif sys.platform == "linux":
         "回收站": "trash://",
     }
 
+    for p in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+              "/boot", "/var", "/dev", "/proc", "/sys", "/root", "/run", "/snap", "/lost+found"):
+        SYSTEM_DIRS.add(os.path.normpath(p))
+
     def openFile(path: str, cwd=None, args=None, mode=None, operation="open"):
         if args:
             logger.warning("xdg-open 不支持参数，已忽略")
@@ -907,18 +1016,70 @@ elif sys.platform == "linux":
     def isAdmin() -> bool:
         return os.geteuid() == 0
 
-    def runAdmin() -> bool:
-        """若当前非管理员，尝试提权并重启。提权成功后本进程会退出，不会返回；若失败则返回 False。"""
+    def findTerminal(shell: str):
+        """找到可用的终端模拟器并拼出在其中执行 shell 命令的参数"""
+        candidates = [
+            ("x-terminal-emulator", lambda exe: [exe, "-e", "sh", "-c", shell]),
+            ("gnome-terminal", lambda exe: [exe, "--", "sh", "-c", shell]),
+            ("konsole", lambda exe: [exe, "-e", "sh", "-c", shell]),
+            ("xfce4-terminal", lambda exe: [exe, "-x", "sh", "-c", shell]),
+            ("xterm", lambda exe: [exe, "-e", "sh", "-c", shell]),
+        ]
+        for name, build in candidates:
+            exe = shutil.which(name)
+            if exe:
+                return build(exe)
+        return None
+
+    def runSudoTerminal(command: list, wait: bool) -> tuple:
+        """没有 pkexec 时回退到终端里的 sudo。
+
+        终端里的 sudo 无法把退出码回传给父进程，故只支持 wait=False 的服务管理；
+        链接创建在 Linux 上不需要提权，不会走这里。"""
+        if wait:
+            logger.warning("终端 sudo 无法等待提权结果")
+            return False, False, tr("终端 sudo 无法等待提权结果")
+        # sudo 自己要从终端读密码，不能重定向它的 stdin；重定向放在 sudo 拉起的 sh 内部
+        inner = shlex.join(command) + " </dev/null >/dev/null 2>&1"
+        shell = shlex.join(["sudo", "-b", "/bin/sh", "-c", inner])
+        args = findTerminal(shell)
+        if not args:
+            return False, False, tr("未找到可用的终端程序")
         try:
-            if Interpret:
-                cmd = ["sudo", sys.executable] + sys.argv
-            else:
-                cmd = ["sudo", app_path] + sys.argv[1:]
-            subprocess.run(cmd, check=True)
-            sys.exit(0)
+            subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return True, False, ""
         except Exception:
-            logger.exception("提权失败")
-            return False
+            logger.exception("终端 sudo 启动失败")
+            return False, False, tr("终端 sudo 启动失败")
+
+    def runAdmin(command: list, wait: bool = False) -> tuple:
+        """Linux 上优先用 pkexec，缺 pkexec 时回退到终端里的 sudo。"""
+        if not command:
+            return False, False, tr("提权启动失败")
+        pkexec = shutil.which("pkexec")
+        if pkexec:
+            try:
+                if wait:
+                    result = subprocess.run([pkexec] + command, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                            text=True)
+                else:
+                    # 非等待：让 shell 在后台拉起命令后退出，pkexec 才能及时返回授权结果；
+                    # 子进程靠文件与父进程通信，不依赖这里的父子关系
+                    shell = shlex.join(command) + " </dev/null >/dev/null 2>&1 &"
+                    result = subprocess.run([pkexec, "/bin/sh", "-c", shell],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.PIPE, text=True)
+                if result.returncode == 0:
+                    return True, False, ""
+                if result.returncode == 126:
+                    return False, True, ""
+                return False, False, tr("提权启动失败") + f" ({result.returncode})"
+            except Exception:
+                logger.exception("pkexec 提权启动失败")
+                return False, False, tr("提权启动失败") + ": pkexec"
+        return runSudoTerminal(command, wait)
 
     def activateWindow(name):
         # Linux 下 Qt 的 activateWindow() 已足够，无需原生调用；
@@ -1025,6 +1186,7 @@ elif sys.platform == "linux":
 
 
 elif sys.platform == "darwin":
+    import shlex
     from ctypes import CDLL, util, c_void_p
 
     Terminal = {
@@ -1049,6 +1211,10 @@ elif sys.platform == "darwin":
         "回收站": os.path.expanduser("~/.Trash"),
     }
 
+    for p in ("/System", "/Library", "/private", "/Applications", "/Volumes", "/Network",
+              "/cores", "/opt", "/usr", "/var", "/etc", "/bin", "/sbin", "/lib"):
+        SYSTEM_DIRS.add(os.path.normpath(p))
+
     def openFile(path: str, cwd=None, args=None, mode=None, operation="open"):
         if args:
             logger.warning("macOS open 命令不支持参数，已忽略")
@@ -1060,18 +1226,29 @@ elif sys.platform == "darwin":
     def isAdmin() -> bool:
         return os.geteuid() == 0
 
-    def runAdmin() -> bool:
-        """若当前非管理员，尝试提权并重启。提权成功后本进程会退出，不会返回；若失败则返回 False。"""
+    def runAdmin(command: list, wait: bool = False) -> tuple:
+        """macOS 通过 osascript 请求管理员权限。
+
+        非等待时让命令在后台运行后再返回授权结果，使父进程能区分取消和已提权；
+        子进程通过文件与父进程通信，不依赖这里的进程关系。"""
+        if not command:
+            return False, False, tr("提权启动失败")
+        shell = shlex.join(command)
+        script = "on run argv\n  do shell script (item 1 of argv) with administrator privileges\nend run"
+        if not wait:
+            shell += " </dev/null >/dev/null 2>&1 &"
         try:
-            if Interpret:
-                cmd = ["sudo", sys.executable] + sys.argv
-            else:
-                cmd = ["sudo", app_path] + sys.argv[1:]
-            subprocess.run(cmd, check=True)
-            sys.exit(0)
+            result = subprocess.run(["osascript", "-e", script, shell],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, text=True)
+            if result.returncode == 0:
+                return True, False, ""
+            if "cancel" in (result.stderr or "").lower():
+                return False, True, ""
+            return False, False, tr("提权启动失败") + f" ({result.returncode})"
         except Exception:
-            logger.exception("提权失败")
-            return False
+            logger.exception("osascript 提权启动失败")
+            return False, False, tr("提权启动失败") + ": osascript"
 
     def activateWindow(name):
         """macOS 下通过 AppKit 强制激活前台，等价于 Windows 的 SetForegroundWindow。
@@ -1168,3 +1345,50 @@ elif sys.platform == "darwin":
 
     def isMenuRegister() -> bool:
         return True
+
+
+def launchAdmin(payload_path: str, wait: bool = False) -> tuple:
+    """以管理员身份运行 O 的 admin 子命令，payload_path 是父进程写好的 JSON 文件。
+
+    源码运行时由解释器执行 o.py，参数最前面要带脚本路径；打包后 o.exe 本身就是目标，
+    参数直接从子命令开始。两种排布只在这里拼，避免调用方写错。
+    返回 (是否成功, 是否用户取消, 错误信息)，含义见 runAdmin。
+    启动失败时删除 payload 文件；启动成功则由子进程读完删除。"""
+    if Interpret:
+        command = [sys.executable, app_path, "admin", payload_path]
+    else:
+        command = [app_path, "admin", payload_path]
+
+    if isAdmin():
+        # 已经是管理员时直接起子进程，不再走提权工具。Windows 用 runas 虽不一定再弹 UAC，
+        # 但 Linux/macOS 在 root 下仍可能要求 polkit 授权，统一直接启动更稳
+        ok, canceled, error = False, False, tr("提权启动失败")
+        try:
+            if wait:
+                flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE, text=True, creationflags=flags)
+                if result.returncode == 0:
+                    ok, error = True, ""
+                else:
+                    error = tr("提权子进程退出码") + f" {result.returncode}"
+            else:
+                if sys.platform == "win32":
+                    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                else:
+                    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+                ok, error = True, ""
+        except Exception:
+            logger.exception("以管理员身份启动子进程失败")
+    else:
+        ok, canceled, error = runAdmin(command, wait=wait)
+    if not ok:
+        try:
+            os.remove(payload_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.exception(f"删除提权参数文件失败: {payload_path}")
+    return ok, canceled, error

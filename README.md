@@ -457,7 +457,7 @@ If you prefer finding launcher items by searching rather than clicking, go to Ri
 
 Launch arguments (args) support two special placeholders: `{Select}`: simulates Ctrl+C at runtime to capture the currently selected text and substitute it in, this feature requires enabling "Hide after running" in the settings; otherwise, the selected content cannot be retrieved. The other is `{env: KEY=value}`, covered in the environment variables section below.
 
-Running as administrator only works for the `File` type. Once checked, child processes can't inherit environment variables.
+Running as administrator only works for the `File` type. Normally an elevated target does not inherit O's environment variables; when process/service management is also configured, the temporary `{env: ...}` variables are passed explicitly to the target.
 
 How you summon it is configured in Settings — global hotkey, mouse side buttons (forward/back), or double-pressing Ctrl.
 
@@ -518,7 +518,7 @@ Due to how Electron apps handle their directory structure, this feature can prev
 
 #### Process / Service Management
 
-This feature only applies to .exe programs and requires administrator privileges. It's meant for rogue processes from software like Baidu Netdisk and WPS, and for software like VMware that leaves several services running after you close it.
+This feature only applies to .exe programs. O requests administrator privileges for the helper process only (UAC on Windows, pkexec or a terminal sudo fallback on Linux, and an administrator prompt on macOS); O itself and the target program normally keep their normal privileges. If "Run as administrator" is also checked on Windows, the same elevation is reused to start the target, so only one prompt is shown. It's meant for rogue processes from software like Baidu Netdisk and WPS, and for software like VMware that leaves several services running after you close it.
 
 Fill-in format: use " | " to separate the various services and processes. If there are spaces, wrap them in "" (quotes). There are whitelists for services and processes, so you don't accidentally crash the system.
 
@@ -530,11 +530,11 @@ If you need something more powerful for dealing with rogue software, you can use
 
 You can use Resource Monitor to search which rogue processes a given software has. Open it via Task Manager -> Performance -> "Run new task" (the arrow on the right) -> Resource Monitor -> Handle search.
 
-How it works: after the user starts the main process, a timer checks the main process status every ten seconds.
+How it works: if a process with the target's file name is already running before launch, O skips service management entirely and starts the target normally without changing services. Otherwise, the elevated helper first disables/starts the configured services and records the current matching process IDs, then reports readiness. O then starts the target. The helper checks the target status every ten seconds and, after the target exits, stops the services and terminates the configured processes. If elevation is canceled, nothing is started; if the target fails to start, the services started for it are stopped again.
 
 Process management: when it detects the user has ended the main process, it ends its attached processes.
 
-Service management: when starting the main process, it first checks the attached services' status; if not set to manual, it sets them to manual, then starts them. When it detects the user has ended the main process, it stops the attached services.
+Service management: when no same-name instance is already running and the main process is started, it first checks the attached services' status; if not set to manual, it sets them to manual, then starts them. When it detects the user has ended the main process, it stops the attached services.
 
 #### Misc
 
@@ -638,7 +638,7 @@ When it's useful:
 1. The C drive is running out of space and you want to move content to the D drive.
 2. You want to keep a piece of software's data in the same folder for management.
 
-It requires administrator privileges. It's recommended to back up the folder before using it.
+On Windows, creating symbolic links may require administrator privileges; O requests elevation only for that step and otherwise keeps normal permissions. On Linux and macOS, creating symbolic links normally needs no elevation. It's recommended to back up the folder before using it.
 Note! Do NOT use it on system folders like C:\Windows!!!
 
 Usage:
@@ -716,4 +716,3 @@ Known issues, shelved for now:
 ### Acknowledgments
 
 [OpenList](https://github.com/OpenListTeam/OpenList)
-

@@ -217,6 +217,32 @@ def runAsync(fn, on_done=None, on_error=None, on_progress=None):
     t.start()
 
 
+def emit(payload: dict, code=0) -> int:
+    """把结果以 JSON 写进 stdout 并返回退出码；写不出去时返回失败码，免得调用方把空输出当成成功。
+
+    直接写 UTF-8 字节而不是文本层：Windows 控制台默认代码页不是 UTF-8，走文本层遇中文会抛 UnicodeEncodeError。"""
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(text.encode("utf-8", "replace") + b"\n")
+            sys.stdout.buffer.flush()
+        else:
+            print(text)
+    except Exception:
+        logger.exception("输出结果失败")
+        return code or 1
+    return code
+
+
+def fail(error: str, detail=None, code=1) -> int:
+    """失败回执。成功时不套信封、直接输出内容本体，只有失败才用 error 区分，
+    调用方按退出码判断成败即可。error 是固定英文码供程序判断，detail 给人和 Agent 看。"""
+    payload = {"error": error}
+    if detail is not None:
+        payload["detail"] = detail
+    return emit(payload, code)
+
+
 def dropFile(event: QDropEvent, file=None, folder=None):
     """文件拖放处理"""
     if not event.mimeData().hasUrls():
@@ -554,29 +580,31 @@ class FileDrop(QLabel):
 
 
 class RuntimeManager:
+    """运行时环境变量管理器。从配置读取环境变量、Python/Java 路径及额外目录，并注入当前进程环境。"""
+
+    class TempEnv:
+        """临时覆盖环境变量，退出 with 时恢复进入前的值。"""
+
+        def __init__(self, envVars: dict):
+            self.envVars = envVars
+            self.saved = {}
+
+        def __enter__(self):
+            for key, value in self.envVars.items():
+                self.saved[key] = os.environ.get(key)
+                os.environ[key] = str(value)
+            return self
+
+        def __exit__(self, excType, excValue, traceback):
+            for key, value in self.saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
     def __init__(self):
-        self.Python = ""
-        self.Java = ""
-        self.Temp_Path = []
-        self.Env_Vars = {}
         self._managed_keys = set()
         self._injected_paths = []
-
-    def loadConfig(self, config):
-        """从配置加载环境变量"""
-        env_config = config.get("Launch.Runtime", {})
-        self.Python = env_config.get("Python", "")
-        self.Java = env_config.get("Java", "")
-        self.Env_Vars = {}
-        self.Temp_Path = []
-        for item in env_config.get("Temp_Path", []):
-            if "=" in item:
-                key, _, val = item.partition("=")
-                k, v = key.strip(), val.strip()
-                if k and v:
-                    self.Env_Vars[k] = v
-            else:
-                self.Temp_Path.append(item)
 
     def expandPaths(self, raw: str) -> list:
         """把一行配置展开成实际要注入 PATH 的目录列表
@@ -624,34 +652,72 @@ class RuntimeManager:
             logger.info(f"环境变量通配路径未匹配到任何子目录 - {raw}")
         return sorted(result)
 
-    def inject(self):
-        """全局注入运行时环境变量到 os.environ"""
+    def inject(self, config):
+        """读取配置并注入运行时环境变量到 os.environ
+
+        从配置中取出环境变量与路径后立即叠加到当前进程；非法配置项会记录日志并跳过，
+        不中断其余项的注入。"""
+        env_config = config.get("Launch.Runtime", {})
+        if not isinstance(env_config, dict):
+            logger.warning("运行时环境配置格式错误，已忽略")
+            env_config = {}
+
+        python = env_config.get("Python", "")
+        if not isinstance(python, str):
+            logger.warning("Python 路径配置格式错误，已忽略")
+            python = ""
+        java = env_config.get("Java", "")
+        if not isinstance(java, str):
+            logger.warning("Java 路径配置格式错误，已忽略")
+            java = ""
+
+        env_vars = {}
+        temp_paths = []
+        items = env_config.get("Temp_Path", [])
+        if not isinstance(items, list):
+            logger.warning("环境变量配置格式错误，已忽略")
+            items = []
+        for index, item in enumerate(items):
+            if not isinstance(item, str):
+                logger.warning(f"环境变量第 {index + 1} 项格式错误，已跳过")
+                continue
+            if "=" not in item:
+                temp_paths.append(item)
+                continue
+            key, _, val = item.partition("=")
+            k, v = key.strip(), val.strip()
+            if not k or not v:
+                continue
+            if "\0" in k or "\0" in v:
+                logger.warning(f"环境变量 {k} 含非法字符，已跳过")
+                continue
+            env_vars[k] = v
+
         # 先清理上次注入的 key
         for key in self._managed_keys:
             os.environ.pop(key, None)
 
         self._managed_keys = set()
 
-        for key, val in self.Env_Vars.items():
-            if val:
-                os.environ[key] = val
-                self._managed_keys.add(key)
+        for key, val in env_vars.items():
+            os.environ[key] = val
+            self._managed_keys.add(key)
 
         path_list = [str(root)]
-        if self.Python:
-            python_dir = os.path.dirname(self.Python)
+        if python:
+            python_dir = os.path.dirname(python)
             if python_dir and os.path.isdir(python_dir):
                 path_list.append(python_dir)
             script_dir = os.path.join(python_dir, "Scripts")
             if os.path.isdir(script_dir):
                 path_list.append(script_dir)
 
-        if self.Java:
-            java_dir = os.path.dirname(self.Java)
+        if java:
+            java_dir = os.path.dirname(java)
             if java_dir and os.path.isdir(java_dir):
                 path_list.append(java_dir)
 
-        for p in self.Temp_Path:
+        for p in temp_paths:
             if not p:
                 continue
             # 含 * 的行展开成若干真实目录，再逐条走存在性检查
@@ -665,20 +731,28 @@ class RuntimeManager:
             if ".PY" not in pathext.upper().split(";"):
                 os.environ["PATHEXT"] = pathext + ";.PY"
 
-        # 注入 PATH：移除旧注入路径，再追加新路径（去重）
-        parts = os.environ.get("PATH", "").split(os.pathsep)
+        # 注入 PATH：先移除上次实际新增的目录，再过滤空段并追加新目录（去重）
+        parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
         if self._injected_paths:
-            removed = {os.path.normpath(p).lower() for p in self._injected_paths}
-            parts = [p for p in parts if p and os.path.normpath(p).lower() not in removed]
-        if path_list:
-            seen = {os.path.normpath(p).lower() for p in parts if p}
-            to_add = [p for p in path_list if os.path.normpath(p).lower() not in seen]
-            if to_add:
-                parts = to_add + parts
-            self._injected_paths = path_list
-        else:
-            self._injected_paths = []
-        os.environ["PATH"] = os.pathsep.join(parts)
+            removed = {os.path.normcase(os.path.normpath(p)) for p in self._injected_paths}
+            parts = [p for p in parts if os.path.normcase(os.path.normpath(p)) not in removed]
+
+        seen = {os.path.normcase(os.path.normpath(p)) for p in parts}
+        to_add = []
+        for p in path_list:
+            norm = os.path.normcase(os.path.normpath(p))
+            if norm not in seen:
+                seen.add(norm)
+                to_add.append(p)
+        # 只记录真正新增的项，原本已在 PATH 里的目录不能算作本类注入，
+        # 否则配置删除后会把宿主原有的 PATH 项一并删掉
+        self._injected_paths = to_add
+        os.environ["PATH"] = os.pathsep.join(to_add + parts)
+
+    def tempEnv(self, envVars: dict):
+        """返回环境变量的临时覆盖上下文，供 with 使用；每次调用都是独立对象。"""
+        return self.TempEnv(envVars)
+
 
 env = RuntimeManager()
 
@@ -1522,4 +1596,3 @@ def _findMatches(line, search_text, case_sensitive, regex):
 #     """移除一级菜单"""
 #     dll = root / "OShellExt.dll"
 #     subprocess.run(["rundll32.exe", f"{dll},RemovePackage"], check=True)
-

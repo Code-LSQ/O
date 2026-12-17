@@ -5,20 +5,21 @@ import copy
 import webbrowser
 from pathlib import Path
 
-from psutil import Process, process_iter, NoSuchProcess, AccessDenied
 from PySide6.QtWidgets import QApplication, QMainWindow, QWidget, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QScrollArea, QLabel, QPushButton, QToolButton, QLineEdit, QComboBox, QMenu, QFormLayout, QFrame, QCheckBox, QSystemTrayIcon, QPlainTextEdit
 from PySide6.QtGui import QAction, QFont, QIcon, QKeySequence, QShortcut, QCursor, QDragEnterEvent, QDropEvent, QDrag
-from PySide6.QtCore import Qt, QSize, Signal, Slot, QEvent, QTimer, QPoint, QMimeData
+from PySide6.QtCore import Qt, QSize, Signal, Slot, QEvent, QTimer, QPoint, QMimeData, QEventLoop
 
-from src.api import AUTHOR, APP_NAME, EXTENSION, logger, theme_dir, user_dir, logo_ico, logo_png, logo_icn, convertPath, getFilePath, filePathWidget, Translator, tr, restartApplication, showFile, dialogBox, messageBox, service, inputDialog, log_file, env, fetchWebTitle, fetchWebIcon, Interpret, OSign, runAsync, app_path
+from src.api import AUTHOR, APP_NAME, EXTENSION, logger, theme_dir, user_dir, logo_ico, logo_png, logo_icn, convertPath, getFilePath, filePathWidget, Translator, tr, restartApplication, showFile, dialogBox, messageBox, inputDialog, log_file, env, fetchWebTitle, fetchWebIcon, Interpret, OSign, app_path, runAsync
 from src.config import SettingsDialog, getConfig
-from src.system import openFile, SYSTEM_ACT, getFileIcon, activateWindow, isAdmin, runAdmin, Terminal, runTerminal, openTerminal, explorerFolder
+from src.system import openFile, SYSTEM_ACT, getFileIcon, activateWindow, launchAdmin, Terminal, runTerminal, openTerminal, explorerFolder
 from src.plugin import getPluginManager, pluginActionMenu
 from src.core.input import GlobalHotkeyListener, KeyCaptureFilter, copyWait
-from src.core.timer import TimerManager
+from src.core.service import PROCESS_LIST, SERVICE_LIST, STAGE_FAILED, STAGE_MONITORING, STAGE_PREPARED, STAGE_SKIPPED, filterList, formatPids, makeTempPath, readStatus, removeFile, servicePids, serviceWaitAttempts, writeControl, writeJson
 from src.gui.control import WindowControl, managePlugins
 
 # 全局快捷键是 hotkey，编辑器快捷键是 shortcut。在程序中只提供一种全局快捷键，即通过启动器的快捷键间接调用，减少复杂性。提供的快捷键页面后续也分成两种。
+
+SERVICE_POLL_ATTEMPTS = 120   # 目标启动后等待子进程确认接管的轮询次数，每次 500ms
 
 
 def execPython(script_path, extra_args=None):
@@ -183,8 +184,7 @@ def setApp(app: QApplication):
         icon = QIcon(str(logo_icn))
     app.setFont(font)
     app.setWindowIcon(icon)
-    env.loadConfig(getConfig())
-    env.inject()
+    env.inject(getConfig())
 
 class SystemTray:
     """系统托盘"""
@@ -246,8 +246,7 @@ class SystemTray:
     
     def showFromTray(self):
         """从托盘显示窗口"""
-        self.parent.show()
-        self.parent.activateWindow()
+        self.parent._topWindow()
     
     def quitFromTray(self):
         """从托盘退出程序"""
@@ -279,125 +278,8 @@ class SystemTray:
         elif reason == QSystemTrayIcon.ActivationReason.DoubleClick or reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.showFromTray()
 
-class ServiceProcess:
-    """监控主进程退出后自动清理附属进程和服务"""
-
-    _active_pids: set = set()
-
-    def __init__(self, process_names: list, service_names: list):
-        self.process_names = process_names
-        self.service_names = service_names
-        self.monitored_pids: set = set()
-        self._initial_pids: set = set()
-        self._timer = None
-        self._cleaned_up = False
-
-    def startMonitor(self, pids: set):
-        """开始监控指定 PID"""
-        dupes = pids & ServiceProcess._active_pids
-        if dupes:
-            logger.warning(f"PID {dupes} 已在监控中，跳过")
-            return
-        ServiceProcess._active_pids |= pids
-        self._initial_pids = pids.copy()
-        self.monitored_pids = pids.copy()
-        self._timer = TimerManager().createTimer()
-        self._timer.setInterval(10000)
-        self._timer.timeout.connect(self._poll)
-        self._timer.start()
-        logger.info(f"开始监控 {len(self.monitored_pids)} 个进程: {self.monitored_pids}")
-
-    def _poll(self):
-        """10s 定时检查主进程是否存活"""
-        alive = set()
-        for pid in self.monitored_pids:
-            try:
-                if Process(pid).is_running():
-                    alive.add(pid)
-            except (NoSuchProcess, AccessDenied):
-                pass
-        self.monitored_pids = alive
-        if not alive:
-            logger.info("主进程已退出，开始清理")
-            self._cleanup()
-        else:
-            logger.info(f"监控中，进程仍存活: {alive}")
-
-    def _cleanup(self):
-        """清理附属进程和服务。
-
-        终止进程、停止服务等阻塞操作放到后台线程执行，避免冻结 GUI
-        线程导致全局快捷键无法呼出启动器。
-        """
-        if self._cleaned_up:
-            return
-        self._cleaned_up = True
-
-        if self._timer:
-            self._timer.stop()
-            self._timer.deleteLater()
-            self._timer = None
-
-        ServiceProcess._active_pids.difference_update(self._initial_pids)
-
-        runAsync(self._cleanupWorker)
-
-    def _cleanupWorker(self):
-        """后台线程执行清理：终止目标进程并停止附属服务"""
-        target_names = [n.strip().strip('"').lower() for n in self.process_names]
-        targets = {}
-        try:
-            for p in process_iter(['pid', 'name']):
-                try:
-                    if p.info['name'] and p.info['name'].lower() in target_names:
-                        targets.setdefault(p.info['name'].lower(), []).append(p.info['pid'])
-                except (NoSuchProcess, AccessDenied):
-                    pass
-        except Exception:
-            logger.exception("遍历进程时出错")
-
-        for name, pids in targets.items():
-            for pid in pids:
-                try:
-                    proc = Process(pid)
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except Exception:
-                        proc.kill()
-                    logger.info(f"已终止进程: {name} (PID {pid})")
-                except (NoSuchProcess, AccessDenied):
-                    pass
-
-        service(self.service_names, "stop", 10)
-        logger.info(f"附属清理完成: 进程={self.process_names}, 服务={self.service_names}")
-
-# 系统关键进程名单（小写），禁止终止
-PROCESS_LIST = {
-    "system", "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
-    "lsass.exe", "svchost.exe", "winlogon.exe", "spoolsv.exe",
-    "conhost.exe", "dwm.exe", "explorer.exe", "taskhostw.exe",
-    "runtimebroker.exe", "securityhealthservice.exe",
-    "msmpeng.exe", "nissrv.exe",
-}
-
-# 系统关键服务名单（小写），禁止停止/修改
-SERVICE_LIST = {
-    "rpcss", "rpceptmapper", "dcomlaunch", "plugplay",
-    "power", "gpsvc", "profsvc", "wpnsystem",
-    "wdnissvc", "windefend", "sense",
-}
-
-def filterList(items: list, whitelist: set, kind: str) -> list:
-    safe = []
-    for item in items:
-        key = item.strip().strip('"').lower()
-        if key in whitelist:
-            logger.warning(f"{kind} \"{item}\" 在系统白名单中，已跳过")
-        else:
-            safe.append(item)
-    return safe
-
+# ServiceProcess 已迁到 src/core/service.py，连同整个服务/进程管理流程一起跑在提权子进程里
+# （见 _runService），GUI 侧不再持有监控对象，也不再需要 Qt 定时器版本的轮询。
 
 def validateNameList(text: str, require_extension=False) -> tuple:
     """校验名称列表格式（| 分隔），返回 (是否合法, 错误信息)"""
@@ -858,7 +740,8 @@ class MainWindow(WindowControl, QMainWindow):
         self._current_group = getConfig().get("Launch.active_group", "")
         self._current_group = _ensureGroup(self._tools, getConfig(), self._current_group)
         self._plugin_shortcuts = []
-        self._service_processes = []
+        self._serviceQueues = {}
+        self._serviceActive = set()
         self.setAcceptDrops(True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._setupUI()
@@ -1789,47 +1672,52 @@ class MainWindow(WindowControl, QMainWindow):
             QTimer.singleShot(500, lambda t=tool: self._runSelect(t))
             return None
 
-        saved_env = {}
-        for k, v in env_vars.items():
-            saved_env[k] = os.environ.get(k)
-            os.environ[k] = v
+        loop = None
+        state = {"error": None}
+        with env.tempEnv(env_vars):
+            try:
+                info = expandTool(tool, self._path_mode)
 
-        try:
-            info = expandTool(tool, self._path_mode)
+                if not info["path"] and info["type"] != "预设":
+                    if notify:
+                        messageBox(self, tr("警告"), tr("路径为空"), 1)
+                    return tr("路径为空")
 
-            if not info["path"] and info["type"] != "预设":
-                if notify:
-                    messageBox(self, tr("警告"), tr("路径为空"), 1)
-                return tr("路径为空")
+                # 为避免信号阻塞，先隐藏再运行
+                if getConfig().get("Launch.run_hide", True):
+                    self.hide()
+                operation = "runas" if tool.get("run_as_admin") and info["type"] == "文件" else "open"
+                service_str = tool.get("service", "").strip()
+                process_str = tool.get("process", "").strip()
 
-            # 为避免信号阻塞，先隐藏再运行
-            if getConfig().get("Launch.run_hide", True):
-                self.hide()
-            operation = "runas" if tool.get("run_as_admin") and info["type"] == "文件" else "open"
-            service_str = tool.get("service", "").strip()
-            process_str = tool.get("process", "").strip()
+                if info["type"] == "预设":
+                    self.runPreset(tool)
+                elif info["type"] == "文件" and Path(info["path"]).suffix.lower() == '.exe' and (service_str or process_str):
+                    if notify:
+                        self._runService(tool, info, service_str, process_str, env_vars, operation)
+                    else:
+                        loop = QEventLoop()
 
-            if info["type"] == "预设":
-                self.runPreset(tool)
-            elif info["type"] == "文件" and Path(info["path"]).suffix.lower() == '.exe' and (service_str or process_str):
-                self._runService(tool, info, service_str, process_str)
-            else:
-                runTool(info, operation)
-            logger.info(f"启动工具: {tool.get('name', '')} ({info['type']})")
-            return None
+                        def onServiceDone(error, state=state, loop=loop):
+                            state["error"] = error
+                            loop.quit()
 
-        except Exception as e:
-            message = tr("启动失败") + f": {str(e)}"
-            logger.error(f"启动工具失败: {e}")
-            if notify:
-                messageBox(self, tr("错误"), message, 1)
-            return message
-        finally:
-            for k, v in saved_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
+                        self._runService(tool, info, service_str, process_str, env_vars, operation,
+                                         onDone=onServiceDone)
                 else:
-                    os.environ[k] = v
+                    runTool(info, operation)
+                logger.info(f"启动工具: {tool.get('name', '')} ({info['type']})")
+                if loop is None:
+                    return None
+
+            except Exception as e:
+                message = tr("启动失败") + f": {str(e)}"
+                logger.error(f"启动工具失败: {e}")
+                if notify:
+                    messageBox(self, tr("错误"), message, 1)
+                return message
+        loop.exec()
+        return state["error"]
 
     def handleChannelAction(self, action: dict) -> dict:
         """处理本机通道送来的动作并返回回执，由 o.py 起服务端时注册。
@@ -1888,17 +1776,36 @@ class MainWindow(WindowControl, QMainWindow):
             self._openEditor(path)
         return {"ok": True, "data": {"opened": len(paths)}}
 
-    def _channelShow(self) -> dict:
-        """另一个 O 进程请求显示本窗口（用户又启动了一次 O）
+    def _topWindow(self):
+        """显示窗口并把它抬到同级窗口的最前面。
 
-        请求来自别的进程，本进程没有前台权限，故取快捷键那条路（_toggleWindow）的写法：
-        先清掉最小化（show() 不还原），再补 raise_() 与系统级的 activateWindow。"""
+        WS_EX_TOPMOST 只保证窗口待在顶层那一层，层内仍按 Z 序排；别的顶层窗口（含各自也置顶的）
+        抢到前面后，置顶开启也会被盖住，这就是置顶「时好时坏」的来源。故置顶之外还要抬 Z 序。
+
+        快捷键、托盘、本机通道、改设置后重建窗口都走这里，显示加抬升只有一份。"""
         if self.windowState() & Qt.WindowState.WindowMinimized:
             self.setWindowState(Qt.WindowState.WindowActive)
         self.show()
+        self._raiseWindow()
+
+    def _raiseWindow(self):
+        """只把窗口抬到同级窗口最前，不改变它的可见性。
+
+        raise_() 只改 Z 序、不动键盘焦点，再补系统级 SetForegroundWindow 把整层重新排一遍；
+        窗口带 WA_ShowWithoutActivating，show() 不会激活它，这两步不能省。
+        请求来自别的进程时本进程没有前台权限，同样依赖 SetForegroundWindow 兜底。
+
+        与 _topWindow() 分开是因为 showEvent 里的调用要排到事件循环下一轮（原因见那里的注释），
+        而那一轮窗口可能已经被隐藏；若复用含 show() 的 _topWindow()，会把刚隐藏的窗口又弹出来。"""
+        if not self.isVisible():
+            return
         self.raise_()
         self.activateWindow()
         activateWindow(self.winId())
+
+    def _channelShow(self) -> dict:
+        """另一个 O 进程请求显示本窗口（用户又启动了一次 O）"""
+        self._topWindow()
         return {"ok": True}
 
     def _checkUpdate(self):
@@ -1977,63 +1884,333 @@ class MainWindow(WindowControl, QMainWindow):
         
         messageBox(self, tr("警告"), tr("未知的预设功能") + f": {path}", 1)
 
-    def _runService(self, tool: dict, info: dict, service_str: str, process_str: str):
-        """启动带有附属服务/进程管理的 exe 程序"""
-        # 运行方式必须在这里透传给 openFile，否则带附属服务的 exe 会一律按无控制台启动，配置的「运行方式」形同虚设
-        path, cwd, args, mode = info["path"], info["cwd"], info["args"], info["mode"]
+    def _runService(self, tool: dict, info: dict, service_str: str, process_str: str, env_vars=None, operation="open",
+                    onDone=None):
+        """启动带有附属服务/进程管理的 exe 程序。
+
+        提权子进程只负责服务和进程管理：禁用、启动服务后写 prepared 状态；
+        主进程收到后自己启动目标（普通权限），再通知子进程 start，由子进程采新 PID 并监控。
+        用户取消提权时放弃整个启动并给出提示；目标启动失败时通知子进程 abort，停止已启动的服务。
+
+        启动前若已有同名进程，跳过整个服务管理：不拉起提权子进程、不改服务，直接按普通方式启动目标。
+        提权子进程启动前还会再检查一次，覆盖等待授权期间才出现的实例；此时子进程写 skipped，
+        主进程再按普通方式启动目标（勾选管理员运行时由子进程直接启动）。
+
+        同名进程检查可能遍历整个进程表，放到后台线程执行，回调回到 GUI 线程后由 _onServiceChecked 继续。
+
+        Windows 上如果同时勾选了「管理员运行」，目标本身需要管理员权限，则复用这次提权，
+        由子进程代为启动目标并传 launch=True，避免再弹一次 UAC。
+
+        onDone 存在时表示有调用方在等待最终结果：不弹窗，终态调用 onDone(error)。
+        """
+        name = tool.get("name", "")
+        path, cwd = info["path"], info["cwd"]
+        path = os.path.abspath(os.path.expandvars(path)) if path else ""
+        cwd = os.path.abspath(os.path.expandvars(cwd)) if cwd else ""
         services = [s.strip().strip('"') for s in service_str.split("|") if s.strip()]
         process_names = [p.strip().strip('"') for p in process_str.split("|") if p.strip()]
 
         services = filterList(services, SERVICE_LIST, "服务")
         process_names = filterList(process_names, PROCESS_LIST, "进程")
 
-        if not isAdmin():
-            if messageBox(self, tr("需要管理员权限"), tr("附属服务/进程管理需要管理员权限，是否重启程序？")):
-                runAdmin()
+        context = {
+            "name": name,
+            "basename": path.replace("/", "\\").rsplit("\\", 1)[-1].lower(),
+            "info": info,
+            "operation": operation,
+            "env": env_vars or {},
+            "services": services,
+            "process": process_names,
+            "path": path,
+            "cwd": cwd,
+            "done": onDone,  # 非 None 表示有调用方在等最终结果：不弹窗，终态通过回调返回
+        }
+
+        def checkPids():
+            try:
+                return context, servicePids([context["basename"]]), ""
+            except Exception as e:
+                return context, None, str(e)
+
+        runAsync(checkPids, on_done=self._onServiceChecked)
+
+    def _onServiceChecked(self, result):
+        """后台检查同名进程完成后的流程：已有实例则按普通方式启动，否则排队做服务管理。"""
+        try:
+            context, pids, error = result
+        except Exception:
+            logger.error(f"服务管理检查回调参数异常: {result}")
+            return
+        if error:
+            logger.error(f"检查同名进程失败: {error}")
+            message = tr("启动失败") + f": {error}"
+            if context.get("done") is None:
+                messageBox(self, tr("错误"), message, 1)
+            self._serviceResult(context, message)
+            return
+        name = context["name"]
+        if pids:
+            logger.info(f"启动前已有同名目标，跳过服务管理: {name}, PID: {formatPids(pids)}")
+            # 异步回调时 runItem 的临时环境变量作用域已结束，启动前在这里重新注入
+            error = None
+            try:
+                with env.tempEnv(context["env"]):
+                    runTool(context["info"], context["operation"])
+            except Exception as e:
+                logger.exception("启动工具失败")
+                error = tr("启动失败") + f": {str(e)}"
+                if context.get("done") is None:
+                    messageBox(self, tr("错误"), error, 1)
+            self._serviceResult(context, error)
+            return
+
+        status_path = makeTempPath()
+        control_path = makeTempPath()
+        payload_path = makeTempPath()
+        launch_child = sys.platform == "win32" and context["operation"] == "runas"
+        payload = {
+            "action": "service",
+            "services": context["services"],
+            "process": context["process"],
+            "path": context["path"],
+            "cwd": context["cwd"],
+            "args": context["info"]["args"] or "",
+            "mode": context["info"]["mode"],
+            "env": context["env"],
+            "status": status_path,
+            "control": control_path,
+            "launch": launch_child,
+        }
+        if not writeJson(payload_path, payload):
+            logger.error(f"写入提权参数失败: {name}")
+            removeFile(status_path)
+            removeFile(control_path)
+            removeFile(payload_path)
+            error = tr("启动失败") + ": " + tr("写入提权参数失败")
+            if context.get("done") is None:
+                messageBox(self, tr("错误"), error, 1)
+            self._serviceResult(context, error)
+            return
+
+        context.update({
+            "status": status_path,
+            "control": control_path,
+            "payload": payload_path,
+            "launch": launch_child,
+            "phase": "monitor" if launch_child else "prepare",
+            "attempts": serviceWaitAttempts(len(context["services"]), launch_child),
+        })
+        self._serviceQueues.setdefault(context["basename"], []).append(context)
+        self._startServiceJob(context["basename"])
+
+    def _startServiceJob(self, basename: str):
+        """同名服务管理任务串行启动：首个任务到达 monitoring 后才启动下一个，
+        避免多个子进程按进程名同时采到同一批新 PID 而重复监控。"""
+        if basename in self._serviceActive:
+            return
+        queue = self._serviceQueues.get(basename)
+        if not queue:
+            self._serviceQueues.pop(basename, None)
+            return
+        context = queue.pop(0)
+        if not queue:
+            self._serviceQueues.pop(basename, None)
+        self._serviceActive.add(basename)
+
+        def launchTask():
+            try:
+                return context, launchAdmin(context["payload"])
+            except Exception as e:
+                logger.exception("服务管理子进程启动失败")
+                return context, (False, False, str(e))
+
+        # 提权调用可能停在授权弹窗，放到后台线程；回调用绑定方法，保证回到 GUI 线程
+        runAsync(launchTask, on_done=self._onServiceLaunched)
+
+    def _serviceResult(self, context: dict, error=None):
+        """把服务管理任务的最终结果回传给等待中的调用方，保证只回调一次。"""
+        callback = context.get("done")
+        context["done"] = None
+        if callback:
+            callback(error)
+
+    def _finishServiceJob(self, context: dict, error=None):
+        """服务管理任务进入终态（已接管/失败/取消/超时）后释放同名队列并回传结果。"""
+        basename = context["basename"]
+        self._serviceActive.discard(basename)
+        self._startServiceJob(basename)
+        self._serviceResult(context, error)
+
+    def _onServiceLaunched(self, jobResult):
+        """后台提权调用的结果回到 GUI 线程后再继续轮询状态。"""
+        try:
+            context, result = jobResult
+        except Exception:
+            logger.error(f"服务管理回调参数异常: {jobResult}")
+            return
+        if not (isinstance(result, tuple) and len(result) == 3):
+            result = (False, False, tr("启动失败"))
+        ok, canceled, error = result
+        if not ok:
+            if canceled:
+                logger.info(f"用户取消提权，已放弃启动: {context['name']}")
+                message = tr("提权已取消")
+                title = tr("提示")
             else:
-                openFile(path, cwd, args, mode)
+                logger.warning(f"服务管理子进程未启动: {context['name']}, {error}")
+                message = tr("启动失败") + ": " + (error or tr("未知错误"))
+                title = tr("错误")
+            if context.get("done") is None:
+                messageBox(self, title, message, 1)
+            self._cleanupServiceFiles(context)
+            self._finishServiceJob(context, message)
+            return
+        self._pollServiceStatus(context)
+
+    def _pollServiceStatus(self, context: dict):
+        """轮询子进程状态：prepared 时由主进程启动目标，monitoring 表示子进程已接管，
+        skipped 表示启动前已有同名目标，由主进程补一次普通启动。"""
+        status = readStatus(context["status"])
+        if status is None:
+            if context["attempts"] > 0:
+                context["attempts"] -= 1
+                QTimer.singleShot(500, lambda: self._pollServiceStatus(context))
+                return
+            self._serviceTimeout(context)
             return
 
-        if services:
-            service(services, "disable", 3)
-            service(services, "start", 10)
+        stage = status.get("stage", "")
+        if stage == STAGE_FAILED:
+            detail = status.get("error", "")
+            error = context.get("pendingError") or (tr("启动失败") + ": " + (detail or tr("未知错误")))
+            logger.error(f"服务管理子进程失败: {context['name']}: {error}")
+            if context.get("done") is None and not context.get("pendingError"):
+                messageBox(self, tr("错误"), error, 1)
+            self._cleanupServiceFiles(context)
+            self._finishServiceJob(context, error)
+            return
+        if stage == STAGE_SKIPPED:
+            logger.info(f"启动前已有同名目标，跳过服务管理: {context['name']}")
+            error = context.get("pendingError")
+            if not context["launch"] and context["phase"] != "aborting":
+                error = self._launchUnmanagedTarget(context)
+                if error and context.get("done") is None:
+                    messageBox(self, tr("错误"), error, 1)
+            self._cleanupServiceFiles(context)
+            self._finishServiceJob(context, error)
+            return
+        if stage == STAGE_PREPARED and context["phase"] == "prepare":
+            self._launchServiceTarget(context)
+            return
+        if stage == STAGE_MONITORING:
+            logger.info(f"服务管理子进程已接管目标进程: {context['name']}")
+            error = context.get("pendingError")
+            self._cleanupServiceFiles(context)
+            self._finishServiceJob(context, error)
+            return
+        if context["attempts"] > 0:
+            context["attempts"] -= 1
+            QTimer.singleShot(500, lambda: self._pollServiceStatus(context))
+            return
+        self._serviceTimeout(context)
 
-        basename = Path(path).name.lower()
-        before_pids = set()
-        for p in process_iter(['pid', 'name']):
-            try:
-                if p.info['name'] and p.info['name'].lower() == basename:
-                    before_pids.add(p.info['pid'])
-            except (NoSuchProcess, AccessDenied):
-                pass
+    def _launchTarget(self, context: dict):
+        """用当前权限启动目标，并临时注入本次启动的环境变量；异常交给调用方处理。"""
+        with env.tempEnv(context["env"]):
+            runTool(context["info"], context["operation"])
 
-        openFile(path, cwd, args, mode)
-        logger.info(f"主程序已启动: {tool.get('name', '')} ({path})")
+    def _launchUnmanagedTarget(self, context: dict):
+        """子进程因已有同名目标而跳过服务管理时，由主进程按普通权限启动目标。
 
-        QTimer.singleShot(3000, lambda: self._startMonitor(path, before_pids, services, process_names))
-        logger.info(f"启动服务管理模式: {tool.get('name', '')}, 服务={services}, 进程={process_names}")
+        返回错误信息，成功返回 None；提示窗由调用方决定是否显示。"""
+        try:
+            self._launchTarget(context)
+        except Exception as e:
+            logger.exception("主进程启动目标失败")
+            return tr("启动失败") + f": {str(e)}"
+        return None
 
-    def _startMonitor(self, path: str, before_pids: set, services: list, process_names: list):
-        """3秒后检测新进程并开始监控"""
-        basename = Path(path).name.lower()
-        after_pids = set()
-        for p in process_iter(['pid', 'name']):
-            try:
-                if p.info['name'] and p.info['name'].lower() == basename:
-                    after_pids.add(p.info['pid'])
-            except (NoSuchProcess, AccessDenied):
-                pass
-
-        new_pids = after_pids - before_pids
-        if not new_pids:
-            logger.warning(f"未检测到新启动的进程: {basename}")
+    def _launchServiceTarget(self, context: dict):
+        """收到 prepared 后在主进程启动目标，并把 start/abort 通知给子进程。"""
+        context["phase"] = "monitor"
+        context["attempts"] = SERVICE_POLL_ATTEMPTS
+        try:
+            self._launchTarget(context)
+        except Exception as e:
+            logger.exception("主进程启动目标失败")
+            message = tr("启动失败") + f": {str(e)}"
+            context["pendingError"] = message
+            if context.get("done") is None:
+                messageBox(self, tr("错误"), message, 1)
+            self._abortServiceJob(context)
             return
 
-        logger.info(f"检测到 {len(new_pids)} 个新进程: {new_pids}")
-        mgr = ServiceProcess(process_names, services)
-        mgr.startMonitor(new_pids)
-        self._service_processes.append(mgr)
-    
+        if not writeControl(context["control"], "start"):
+            logger.error(f"通知服务管理子进程失败: {context['name']}")
+            message = tr("启动失败") + ": " + tr("通知服务管理子进程失败")
+            context["pendingError"] = message
+            if context.get("done") is None:
+                messageBox(self, tr("错误"), message, 1)
+            self._abortServiceJob(context)
+            return
+        logger.info(f"服务管理子进程已准备就绪，主进程已发起启动: {context['name']}")
+        QTimer.singleShot(500, lambda: self._pollServiceStatus(context))
+
+    def _abortServiceJob(self, context: dict):
+        """让子进程收尾并等它报告终态，期间不释放同名队列。
+
+        目标启动失败或 start 通知写不进去时，子进程可能还在等控制文件；
+        立即释放队列会让下一个任务的服务被旧子进程迟到的停止操作影响。"""
+        if not writeControl(context["control"], "abort"):
+            logger.error(f"通知服务管理子进程终止失败: {context['name']}")
+        context["phase"] = "aborting"
+        context["attempts"] = serviceWaitAttempts(len(context["services"]), False) + 20
+        QTimer.singleShot(500, lambda: self._pollServiceStatus(context))
+
+    def _serviceTimeout(self, context: dict):
+        """等待子进程状态超出预算后提示并给出打开日志的入口。"""
+        logger.warning(f"服务管理子进程未返回状态: {context['name']}")
+        if context["phase"] == "aborting":
+            self._cleanupServiceFiles(context)
+            self._finishServiceJob(context, context.get("pendingError") or tr("等待服务管理子进程结果超时"))
+            return
+        if context["phase"] == "prepare":
+            # 子进程可能还在准备服务，写 abort 让它准备完后收尾并停止已启动的服务
+            writeControl(context["control"], "abort")
+        else:
+            removeFile(context["control"])
+        removeFile(context["status"])
+        removeFile(context["payload"])
+
+        message = context.get("pendingError") or tr("等待服务管理子进程结果超时")
+        if context.get("done") is None:
+            dialog = QDialog(self)
+            dialog.setWindowTitle(tr("警告"))
+            dialog.setMinimumWidth(360)
+            layout = QVBoxLayout(dialog)
+            label = QLabel(tr("等待服务管理子进程结果超时"))
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            btn_layout = QHBoxLayout()
+            log_btn = QPushButton(tr("打开日志"))
+            ok_btn = QPushButton(tr("确定"))
+            btn_layout.addStretch()
+            btn_layout.addWidget(log_btn)
+            btn_layout.addStretch()
+            btn_layout.addWidget(ok_btn)
+            btn_layout.addStretch()
+            log_btn.clicked.connect(lambda: self._openEditor(str(log_file)))
+            ok_btn.clicked.connect(dialog.accept)
+            layout.addLayout(btn_layout)
+            dialog.exec()
+        self._finishServiceJob(context, message)
+
+    def _cleanupServiceFiles(self, context: dict):
+        """删除本次服务管理使用的临时文件。"""
+        removeFile(context["status"])
+        removeFile(context["control"])
+        removeFile(context["payload"])
+
     def _configDialog(self):
         """显示设置对话框"""
         app_config = getConfig()
@@ -2043,8 +2220,7 @@ class MainWindow(WindowControl, QMainWindow):
         dialog.exec()
     
     def _configAccept(self):
-        env.loadConfig(getConfig())
-        env.inject()
+        env.inject(getConfig())
         listener = GlobalHotkeyListener()
         self._path_mode = getConfig().get("Launch.path_mode", "absolute")
         self._on_top = getConfig().get("Launch.on_top", False)
@@ -2079,8 +2255,10 @@ class MainWindow(WindowControl, QMainWindow):
         
         # 恢复窗口位置和可见状态
         self.setGeometry(self.geometry())
+        # setWindowFlags() 会让窗口重建并短暂掉出顶层那一层，可见时按 _topWindow 重新排一次，
+        # 否则改完设置只要立刻切到别的窗口就会退回被盖住的状态
         if self.isVisible():
-            self.show()
+            self._topWindow()
     
     def _loadGeometry(self):
         """加载窗口位置和大小"""
@@ -2201,13 +2379,11 @@ class MainWindow(WindowControl, QMainWindow):
     @Slot()
     def _toggleWindow(self):
         """接收全局快捷键（双击 Ctrl、Ctrl+L），显示/隐藏启动器"""
-        if self.windowState() & Qt.WindowState.WindowMinimized:
-            self.setWindowState(Qt.WindowState.WindowActive)
-        elif self.isVisible():
+        if not (self.windowState() & Qt.WindowState.WindowMinimized) and self.isVisible():
             self.hide()
             return
 
-        self.show()
+        self._topWindow()
 
     def keyPressEvent(self, event):
         """键盘事件"""
@@ -2230,6 +2406,13 @@ class MainWindow(WindowControl, QMainWindow):
         if getConfig().get("Launch.mouse_follow", False):
             cursor = QCursor.pos()
             self.move(cursor.x() - self.width() // 2, cursor.y() - self.height() // 2)
+
+        # 所有显示路径（托盘、快捷键、本机通道、鼠标跟随）都会经过这里，统一在事件返回后补一次抬升；
+        # 直接在 showEvent 里改窗口层级会被 Qt 后续的显示逻辑覆盖，故排到事件循环下一轮再执行。
+        # 只能调 _raiseWindow()，不能调 _topWindow()：快捷键走 QueuedConnection，同一轮里
+        # 「显示→隐藏」会先于这个回调跑完，含 show() 的版本会把刚隐藏的窗口又弹出来。
+        if self._on_top:
+            QTimer.singleShot(0, self._raiseWindow)
 
         if hasattr(self, '_usage_monitor'):
             self._usage_monitor.resume(getattr(self, '_usage_timer_was_active', False))

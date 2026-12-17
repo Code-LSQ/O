@@ -15,12 +15,13 @@ import subprocess
 from PySide6.QtCore import QObject, QUrl, QUrlQuery, QTimer, QEventLoop, QCoreApplication
 from PySide6.QtWebSockets import QWebSocket, QWebSocketServer
 
-from src.api import APP_NAME, VERSION, Interpret, app_path, config_file, env, logger, root
+from src.api import APP_NAME, VERSION, Interpret, Translator, app_path, config_file, emit, env, fail, logger, root
 from src.config import DEFAULT_CONFIG, getConfig
 from src.system import Terminal
 
 PORT_SPAN = 10          # 起始端口被占用时向后试探的个数
 CHANNEL_TIMEOUT = 3.0
+RUN_TIMEOUT = 300.0     # run 要等提权与服务管理终态，用户操作 UAC 可能超过普通回执超时
 
 MODE_UNSET = object()   # 区分「没有传 --mode」与「传了 --mode none」，后者表示无控制台
 
@@ -285,32 +286,6 @@ def waitInstance(timeout=20.0):
     return None
 
 
-def emit(payload: dict, code=0) -> int:
-    """把结果以 JSON 写进 stdout 并返回退出码；写不出去时返回失败码，免得调用方把空输出当成成功。
-
-    直接写 UTF-8 字节而不是文本层：Windows 控制台默认代码页不是 UTF-8，走文本层遇中文会抛 UnicodeEncodeError。"""
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    try:
-        if hasattr(sys.stdout, "buffer"):
-            sys.stdout.buffer.write(text.encode("utf-8", "replace") + b"\n")
-            sys.stdout.buffer.flush()
-        else:
-            print(text)
-    except Exception:
-        logger.exception("输出结果失败")
-        return code or 1
-    return code
-
-
-def fail(error: str, detail=None, code=1) -> int:
-    """失败回执。成功时不套信封、直接输出内容本体，只有失败才用 error 区分，
-    调用方按退出码判断成败即可。error 是固定英文码供程序判断，detail 给人和 Agent 看。"""
-    payload = {"error": error}
-    if detail is not None:
-        payload["detail"] = detail
-    return emit(payload, code)
-
-
 def resolveMode(value):
     """把 --mode 的取值映射成配置里的运行方式，none 表示无控制台；取值非法时抛 ValueError"""
     if value.lower() == "none":
@@ -488,8 +463,12 @@ def cmdRun(argv) -> int:
         except ValueError:
             return fail("bad_mode", args.mode)
 
+    # 服务管理工具会等待提权和服务准备完成，不能沿用普通动作的 3 秒回执超时
+    hasService = str(found.get("service", "") or "").strip() or str(found.get("process", "") or "").strip()
+    timeout = RUN_TIMEOUT if hasService else CHANNEL_TIMEOUT
+
     try:
-        result = sendAction(action)
+        result = sendAction(action, timeout=timeout)
     except TimeoutError:
         return fail("channel_timeout", "connected to an instance but got no reply in time")
 
@@ -505,7 +484,7 @@ def cmdRun(argv) -> int:
         if socket is None:
             return fail("instance_not_ready", "started an instance but its channel never came up")
         try:
-            result = sendAction(action, socket)
+            result = sendAction(action, socket, timeout=timeout)
         except TimeoutError:
             return fail("channel_timeout", "connected to an instance but got no reply in time")
 
@@ -522,15 +501,34 @@ def cmdExec(argv) -> int:
     那边 setApp() 已经注入过；少了这步，脚本里再起的子进程就看不到配置的 Python/Java 与自定义环境变量。"""
     if not argv:
         return fail("script_required", "exec requires a script path")
-    env.loadConfig(getConfig())
-    env.inject()
+    env.inject(getConfig())
     from src.main import execPython
     return execPython(argv[0], argv[1:])
+
+
+def cmdAdmin(argv) -> int:
+    """admin：内部子命令，执行需管理员权限的附属服务/进程管理与符号链接操作。
+
+    用于 O 在需要管理员时经平台提权工具拉起自己（见 src/system.py 的 launchAdmin），不出现在 -h 的 epilog 里。
+
+    第一个参数是父进程写好的 payload 文件路径，子进程按文件里的 action 分流，
+    读完即删。这样设计是因为命令行要经 ShellExecuteW/提权工具交出去，
+    多参数的引号拼接在路径含空格或引号时会传错，敏感的环境变量也不该出现在命令行里
+    （见 src/core/service.py 的 runAdminChild）。
+
+    为什么要单独一个子命令而不是复用 exec：exec 是面向用户的公开命令，脚本跑完会
+    因 sys.stdin 不为 None 而执行 os.system("pause")、并尝试分配控制台（见 main.execPython），
+    提权出来的后台进程会挂在那里等按键、还多弹一个黑框。"""
+    env.inject(getConfig())
+    Translator().setLanguage(getConfig().get("language", "简体中文"))
+    from src.core.service import runAdminChild
+    return runAdminChild(argv)
 
 
 # 不显示窗口的子命令表：o.py 用它决定哪些命令行交给 CLI，runCli 也照它分发
 COMMANDS = {
     "exec": cmdExec,
+    "admin": cmdAdmin,
     "list": cmdList,
     "add": cmdAdd,
     "run": cmdRun,
@@ -541,7 +539,7 @@ def runCli(argv) -> int:
     """CLI 入口：按子命令分发并返回退出码。
 
     open（含裸路径）由 o.py 走 GUI 路径，不进这里；exec 虽然是老功能，但它同样不显示窗口，
-    所以一并归到这条路径上。"""
+    所以一并归到这条路径上。admin 同理，且它必须不显示窗口 —— 它是提权出来的后台进程。"""
     handler = COMMANDS.get(argv[0])
     if not handler:
         return fail("unknown_command", argv[0])
