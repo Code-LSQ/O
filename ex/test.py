@@ -8,6 +8,7 @@
     --perf                    性能测试
     --exception               异常测试
     --locale                  翻译键检查（对比 src/lang 下全部语言文件，只报告不失败）
+    --compile                 语法检查、验证（compile 全部源码，可指定文件或目录，有语法错误时失败）
     --all                     运行全部测试
     -m                 启动程序本体并启用 tracemalloc 内存追踪 + Qt 对象计数
     -h, --help                帮助
@@ -277,7 +278,8 @@ def applyMock(
 # 也会漏掉参数跨行、以及字符串里带引号的情况。只认 tr("字面量")，
 # 变量、f-string、拼接一律算作非字面量，单独统计出来便于人工排查。
 
-_LOCALE_SKIP_DIRS = {"venv", ".venv", "env", "build", "dist", "__pycache__", ".git", "data"}
+# 静态检查（翻译键、语法）共用的跳过目录：虚拟环境、构建产物、版本控制与数据目录
+_SKIP_DIRS = {"venv", ".venv", "env", "build", "dist", "__pycache__", ".git", "data"}
 
 # 扫描结果缓存：TestTranslationKeys 的用例各自独立，重复遍历全项目代价高。
 # 以前用空字典当哨兵（if not _TR_CACHE），缓存一旦填上就再也不会失效，同一进程里
@@ -300,7 +302,7 @@ def _iterSourceFiles():
     files = []
     for path in Path(_project).rglob("*.py"):
         rel = path.relative_to(_project)
-        if any(part in _LOCALE_SKIP_DIRS for part in rel.parts):
+        if any(part in _SKIP_DIRS for part in rel.parts):
             continue
         files.append(rel)
     return sorted(files, key=lambda p: p.as_posix())
@@ -2991,19 +2993,103 @@ class TestTranslationKeys(unittest.TestCase):
             logger.warning(f"  非字面量 tr(): {location}")
 
 
+# Group: compile (语法检查)
+
+_COMPILE_TARGET = ""    # --compile 的目标：空为全项目，否则是文件或目录（相对项目根或绝对路径）
+
+
+def _displayPath(path):
+    """项目内路径显示为相对 posix 形式，项目外退回绝对 posix 形式"""
+    try:
+        return path.relative_to(_project).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _compileTargetFiles():
+    """按 --compile 目标收集待检查文件，返回 posix 风格路径字符串列表
+
+    目标为目录时套用与全项目相同的跳过规则（相对该目录判断），
+    报告路径带目录前缀；目标不存在抛 FileNotFoundError，
+    属于用法错误，由用例转成失败提示。"""
+    if not _COMPILE_TARGET:
+        return [_displayPath(path) for path in _iterSourceFiles()]
+
+    target = Path(_COMPILE_TARGET)
+    if not target.is_absolute():
+        target = Path(_project) / target
+
+    if target.is_file():
+        if target.suffix != ".py":
+            raise ValueError(f"目标不是 Python 源码文件: {_COMPILE_TARGET}")
+        return [_displayPath(target)]
+    if target.is_dir():
+        files = []
+        for path in target.rglob("*.py"):
+            rel = path.relative_to(target).as_posix()
+            if any(part in _SKIP_DIRS for part in rel.split("/")):
+                continue
+            files.append(f"{_displayPath(target)}/{rel}")
+        return sorted(files)
+    raise FileNotFoundError(_COMPILE_TARGET)
+
+
+class TestCompileCheck(unittest.TestCase):
+    """用 compile() 验证源码语法，有语法错误时用例失败
+
+    按运行环境约定使用 compile(open(file, "rb").read(), file, "exec")：以字节读入，
+    由解释器按 PEP 263 编码声明自行解码，避免手工解码造成误报；compile 只在内存中
+    编译，不经 py_compile 与 import，不会生成 .pyc。输出用 print 而非 logger：
+    检查结果是给人看的正文，不是运行日志。
+    """
+
+    def testCompileSources(self):
+        """逐文件 compile() 验证语法，全部错误打印成 文件:行号: 消息，有错误时用例失败"""
+        try:
+            files = _compileTargetFiles()
+        except (FileNotFoundError, ValueError) as e:
+            self.fail(f"无效的 --compile 目标 {_COMPILE_TARGET!r}: {e}")
+
+        errors = []
+        for rel in files:
+            full = Path(_project) / rel
+            try:
+                compile(full.read_bytes(), str(full), "exec")
+            except (SyntaxError, ValueError) as e:
+                # ValueError 已涵盖 UnicodeDecodeError；非 SyntaxError 的没有行号与 msg，退化为 0 与 str(e)
+                errors.append((
+                    rel,
+                    getattr(e, "lineno", 0) or 0,
+                    getattr(e, "msg", "") or str(e),
+                ))
+
+        if errors:
+            print(f"=== 语法错误（{len(errors)} 个）===")
+            for rel, line, msg in errors:
+                print(f"  {rel}:{line}: {msg}")
+        else:
+            print(f"全部 {len(files)} 个源码文件语法检查通过")
+
+        # 一个文件都扫不到说明目标路径或跳过目录配置出了问题，属于环境级错误
+        self.assertTrue(files, "未扫描到任何源码文件")
+        # 有语法错误时也让用例失败，供 Agent 和自动化流程通过退出码判断结果
+        self.assertFalse(errors, f"{len(errors)} 个源码文件存在语法错误")
+
+
 # CLI + 测试编排
 
 
 _GROUP_REGISTRY = {}
 
 
-def _register(group_name, test_classes, description=""):
+def _register(group_name, test_classes, description="", takes_target=False):
     loader = unittest.TestLoader()
     count = sum(loader.loadTestsFromTestCase(cls).countTestCases() for cls in test_classes)
     _GROUP_REGISTRY[group_name] = {
         "classes": test_classes,
         "description": description,
         "count": count,
+        "takes_target": takes_target,
     }
     return test_classes
 
@@ -3161,6 +3247,15 @@ _register(
     "翻译键检查 (tr 键 vs src/lang)",
 )
 
+_register(
+    "compile",
+    [
+        TestCompileCheck,
+    ],
+    "语法检查 (compile 全部源码，可指定文件或目录)",
+    takes_target=True,
+)
+
 
 # 内存调试工具 (用于 -m)
 
@@ -3276,19 +3371,32 @@ def _patchMainWindow():
 
 
 def main():
+    global _COMPILE_TARGET
+
     parser = argparse.ArgumentParser(
         prog="test.py",
         description="O 测试模块",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     for name, info in _GROUP_REGISTRY.items():
-        parser.add_argument(
-            f"--{name}", action="store_true", help=f'{info["description"]} ({info["count"]} 个测试)'
-        )
+        if info["takes_target"]:
+            # 带目标的分组用可选值参数：未传为 None，传了未带值为 ""（查全项目）
+            parser.add_argument(
+                f"--{name}", nargs="?", const="", default=None,
+                help=f'{info["description"]} ({info["count"]} 个测试)',
+            )
+        else:
+            parser.add_argument(
+                f"--{name}", action="store_true",
+                help=f'{info["description"]} ({info["count"]} 个测试)',
+            )
     parser.add_argument("--all", action="store_true", help="运行全部测试")
     parser.add_argument("-m", "--me", action="store_true", help="启动程序本体并启用内存追踪")
 
     args = parser.parse_args()
+
+    if args.compile is not None:
+        _COMPILE_TARGET = args.compile
 
     if args.me:
         _memInit()
@@ -3301,7 +3409,12 @@ def main():
     if args.all:
         selected = list(_GROUP_REGISTRY.keys())
     else:
-        selected = [name for name in _GROUP_REGISTRY if getattr(args, name)]
+        # store_true 未传为 False；带目标的分组未传为 None、传了未带值为 ""。
+        # not in (None, False) 对两种参数形态统一判定「是否选中」
+        selected = [
+            name for name in _GROUP_REGISTRY
+            if getattr(args, name) not in (None, False)
+        ]
 
     if not selected:
         parser.print_help()
