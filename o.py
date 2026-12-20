@@ -91,6 +91,11 @@ def main():
     from src.cli import COMMANDS, runCli
     if argv[:1] and argv[0] in COMMANDS:
         sys.exit(runCli(argv))
+
+    # update 是更新脚本专用的启动模式：加载主界面，显示后回收 old 文件夹
+    updateMode = argv[:1] == ["update"]
+    if updateMode:
+        argv = argv[1:]
     action = parseArgs(argv)
 
     from src.main import MainWindow, setApp
@@ -113,7 +118,7 @@ def main():
     getDevice(app)
 
     # 已有实例就把这次启动交给它
-    if handOver(action["content"]):
+    if not updateMode and handOver(action["content"]):
         sys.exit(0)
 
     window = MainWindow(app, action["content"])
@@ -123,6 +128,10 @@ def main():
     # 转发来的动作可能指向插件动作，落在插件初始化之前会找不到。服务端由 cli 持有引用并接了退出清理
     from src.cli import startServer
     QTimer.singleShot(0, lambda: startServer(window.handleChannelAction))
+
+    if updateMode:
+        from src.update import startUpdateCleanup
+        QTimer.singleShot(0, lambda: startUpdateCleanup(window))
 
     sys.exit(app.exec())
 

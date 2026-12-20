@@ -7,7 +7,7 @@ from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QTe
 from PySide6.QtCore import Qt, QTimer
 
 from src.config import SettingsDialog, getConfig
-from src.api import root, logger, tr, encodingName, APP_NAME, getFilePath, urlToPath, restartApplication, messageBox, inputDialog, showFile, ENCODING_MAP
+from src.api import root, logger, tr, encodingName, APP_NAME, getFilePath, urlToPath, restartApplication, messageBox, inputDialog, showFile, ENCODING_MAP, fileType
 from src.system import setMenu, isMenuRegister
 from src.file import FolderPanelManager, createBackup
 from src.core.md import extractToc
@@ -15,6 +15,16 @@ from src.gui.find_re import FindReplaceDialog
 from src.gui.tab import EditorTab
 from src.gui.view import ViewMode, readFile
 from src.gui.control import WindowControl, MenuControl
+
+
+_ARCHIVE_GROUPS = ("ZIP", "TAR", "ARCHIVE")
+
+
+def isArchiveFile(file_path: str) -> bool:
+    """判断路径是否属于禁止按文本写回的压缩包格式"""
+    return bool(file_path) and any(
+        fileType(file_path, group) for group in _ARCHIVE_GROUPS
+    )
 
 
 class EditorWindow(WindowControl, QMainWindow):
@@ -309,7 +319,13 @@ class EditorWindow(WindowControl, QMainWindow):
         """执行自动保存"""
         for i, editor in enumerate(self._iterEditors()):
             file_path = editor.file_path
-            if editor.getHandler(ViewMode.GALLERY).is_viewing_archive_image or not file_path or not editor.is_modified:
+            if (
+                not editor.isEditableText()
+                or not file_path
+                or not editor.is_modified
+                or not os.path.exists(file_path)
+                or isArchiveFile(file_path)
+            ):
                 continue
             
             try:
@@ -680,15 +696,29 @@ class EditorWindow(WindowControl, QMainWindow):
         self.statusBar().showMessage(
             tr("已打开") + ": " + os.path.abspath(file_path), 3000)
 
-    def saveFile(self) -> bool:
-        """保存当前文件"""
+    def saveFile(self, force: bool = False) -> bool:
+        """保存当前文件（force 供另存为流程跳过未修改和目标存在性检查；
+        QAction 触发时传入的 checked 恰为 False，不影响默认行为）"""
         editor = self.getEditor()
         if not editor:
             return False
 
+        # 图像、图库、十六进制等派生视图的文本不能写回原文件
+        if not editor.isEditableText():
+            return True
+
         file_path = editor.file_path
 
-        if editor.getHandler(ViewMode.GALLERY).is_viewing_archive_image or not file_path:
+        # 未修改不写盘：防止把图像/十六进制视图的文本状态（空文本、转储）覆盖回原文件
+        if not force and not editor.is_modified:
+            return True
+
+        if (
+            not file_path
+            or isArchiveFile(file_path)
+            or (not force and not os.path.exists(file_path))
+        ):
+            # 压缩包本身与其内部内容（图片标记 / 虚拟路径）不允许写回，转另存为
             return self.saveFileAs()
 
         encoding = editor.encoding
@@ -718,7 +748,7 @@ class EditorWindow(WindowControl, QMainWindow):
     def saveFileAs(self) -> bool:
         """另存为"""
         editor = self.getEditor()
-        if not editor:
+        if not editor or not editor.isEditableText():
             return False
 
         file_path, _ = QFileDialog.getSaveFileName(self, tr("另存为"), "", tr("所有文件") + " (*.*);;" + tr("文本文件") + " (*.txt)")
@@ -727,7 +757,9 @@ class EditorWindow(WindowControl, QMainWindow):
             return False
 
         editor.setFilePath(file_path)
-        return self.saveFile()
+        # 已另存到新文件，脱离压缩包内容查看状态，避免 saveFile 再次转回另存为
+        editor.getHandler(ViewMode.GALLERY).is_viewing_archive_image = False
+        return self.saveFile(True)
 
     def openWithEnc(self, encoding: str):
         """以指定编码打开当前文件"""
@@ -760,8 +792,17 @@ class EditorWindow(WindowControl, QMainWindow):
             self.statusBar().showMessage(tr("没有打开的文件"), 2000)
             return
 
+        if not editor.isEditableText():
+            return
+
         file_path = editor.file_path
-        if editor.getHandler(ViewMode.GALLERY).is_viewing_archive_image or not file_path:
+        if (
+            editor.getHandler(ViewMode.GALLERY).is_viewing_archive_image
+            or not file_path
+            or not os.path.exists(file_path)
+            or isArchiveFile(file_path)
+        ):
+            # 压缩包与其内部内容不允许写回
             self.statusBar().showMessage(tr("文件未保存，请先保存文件"), 2000)
             return
 
@@ -984,28 +1025,28 @@ class EditorWindow(WindowControl, QMainWindow):
     
     def removeEmptyLines(self):
         editor = self.getEditor()
-        if not editor:
+        if not editor or not editor.isEditableText():
             return
         count = editor.stripEmptyLines()
         self.statusBar().showMessage(str(count) + " " + tr("行空行已去除"), 2000)
 
     def stripLeadingSpace(self):
         editor = self.getEditor()
-        if not editor:
+        if not editor or not editor.isEditableText():
             return
         editor.stripLeading()
         self.statusBar().showMessage(tr("已去除行首空格"), 2000)
 
     def stripTrailingSpace(self):
         editor = self.getEditor()
-        if not editor:
+        if not editor or not editor.isEditableText():
             return
         editor.stripTrailing()
         self.statusBar().showMessage(tr("已去除行尾空格"), 2000)
 
     def indentLines(self):
         editor = self.getEditor()
-        if not editor:
+        if not editor or not editor.isEditableText():
             return
         editor.indentLines()
         self.statusBar().showMessage(tr("已添加行首缩进"), 2000)

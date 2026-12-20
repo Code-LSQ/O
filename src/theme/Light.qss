@@ -192,6 +192,12 @@ QLabel#cpu_label {
     background: transparent;
 }
 
+QLabel#title_notice {
+    padding: 0 10px;
+    color: #000000;
+    background: transparent;
+}
+
 QWidget#toc_panel {
     background: #fafafa;
 }

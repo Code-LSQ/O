@@ -11,7 +11,6 @@
     plugins = pm.scanPlugins()"""
 
 import sys
-import shutil
 import importlib
 import inspect
 from abc import ABC
@@ -336,7 +335,10 @@ class PluginManager(Singleton):
         config.save()
     
     def deletePlugin(self, plugin_name: str) -> list:
-        """删除插件文件及关联数据，返回错误列表"""
+        """将插件文件及关联数据移入回收站，返回错误列表。
+
+        先停用插件再移动文件，避免插件的线程或定时器仍在使用已移走的文件。
+        每个路径独立处理，失败项保留并记录，不退回普通删除。"""
         errors = []
 
         entry = self._scan_cache.get(plugin_name)
@@ -345,28 +347,32 @@ class PluginManager(Singleton):
         else:
             plugin_file = plugin_dir / f"{plugin_name}.py"
             cached_class = None
-        if plugin_file and plugin_file.exists():
-            try:
-                plugin_file.unlink()
-            except Exception as e:
-                errors.append(f"插件文件: {e}")
-
-        if cached_class:
-            for f in cached_class.file:
-                p = Path(f)
-                try:
-                    if p.is_dir():
-                        shutil.rmtree(p)
-                    elif p.exists():
-                        p.unlink()
-                except Exception as e:
-                    errors.append(f"清理文件 {p}: {e}")
 
         if plugin_name in self.plugins:
             self.disablePlugin(plugin_name)
 
         if plugin_name in self.enabled_plugins:
             del self.enabled_plugins[plugin_name]
+
+        from src.system import moveTrash
+
+        if plugin_file and plugin_file.exists():
+            try:
+                if not moveTrash(str(plugin_file)):
+                    errors.append(f"插件文件: {plugin_file}")
+            except Exception as e:
+                errors.append(f"插件文件: {e}")
+
+        if cached_class:
+            for f in cached_class.file:
+                p = Path(f)
+                if not p.exists() and not p.is_symlink():
+                    continue
+                try:
+                    if not moveTrash(str(p)):
+                        errors.append(f"插件关联文件: {p}")
+                except Exception as e:
+                    errors.append(f"插件关联文件 {p}: {e}")
 
         return errors
 

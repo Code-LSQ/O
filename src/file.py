@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, QModelIndex, QDir, QAbstractItemModel
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QAction
 
 from src.api import logger, getTimestamp, EXTENSION, ENCODING_MAP, dialogBox, messageBox, tr, showFile, formatFileSize, backup_dir, fileType
-from src.system import openTerminal
+from src.system import openTerminal, moveTrash
 from src.gui.view import ViewMode, listArchive, readArchive
 
 
@@ -106,8 +106,10 @@ def _cleanBackups() -> None:
             if backup_file.is_file():
                 file_mtime = backup_file.stat().st_mtime
                 if file_mtime < cutoff_time:
-                    backup_file.unlink()
-                    logger.info(f"已删除过期备份: {backup_file.name}")
+                    # 历史备份可能是用户文件的最后一份可恢复内容，过期后也送入回收站；
+                    # 失败时保留原文件，不弹窗，下次创建备份时还会再尝试。
+                    if moveTrash(str(backup_file)):
+                        logger.info(f"已移动过期备份到回收站: {backup_file.name}")
     except Exception:
         logger.exception("清理旧备份失败")
 
@@ -649,18 +651,11 @@ class FolderPanelManager:
             if is_image:
                 if self.main_window._use_tabs:
                     editor = self.main_window.addTab(display_path)
-                    editor.file_path = self.current_archive_path
-                    gallery = editor.getHandler(ViewMode.GALLERY)
-                    gallery.archive_type = "zip" if fileType(self.current_archive_path, "ZIP") else "tar"
-                    handler = editor.getHandler(ViewMode.IMAGE)
-                    handler.openArchiveImage(editor, self.current_archive_path, item.full_path)
                 else:
                     editor = self.main_window.single_editor
-                    editor.file_path = self.current_archive_path
-                    gallery = editor.getHandler(ViewMode.GALLERY)
-                    gallery.archive_type = "zip" if fileType(self.current_archive_path, "ZIP") else "tar"
-                    handler = editor.getHandler(ViewMode.IMAGE)
-                    handler.openArchiveImage(editor, self.current_archive_path, item.full_path)
+                editor.file_path = self.current_archive_path
+                gallery = editor.getHandler(ViewMode.GALLERY)
+                gallery.openArchiveImage(editor, self.current_archive_path, item.full_path)
             else:
                 try:
                     content_str = content.decode("utf-8", errors="replace")

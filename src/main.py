@@ -1013,7 +1013,17 @@ class MainWindow(WindowControl, QMainWindow):
         title_layout = QHBoxLayout(title_bar)
         title_layout.setContentsMargins(0, 0, 0, 0)
         title_layout.setSpacing(0)
+        self.title_notice = QLabel()
+        self.title_notice.setObjectName("title_notice")
+        self.title_notice.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.title_notice.hide()
+        title_layout.addWidget(self.title_notice)
         title_layout.addStretch(1)
+
+        # 复用同一个计时器，避免上一条提示的延时清空提前抹掉新提示
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(self.clearTitleNotice)
 
         self.createMonitor()
         title_layout.addWidget(self.cpu_label)
@@ -1040,6 +1050,18 @@ class MainWindow(WindowControl, QMainWindow):
         """标题栏双击"""
         if event.button() == Qt.MouseButton.LeftButton:
             self.toggleMax()
+
+    def showTitleNotice(self, text: str, duration: int = 3000):
+        """在标题栏左侧临时显示提示，duration 毫秒后自动清空。"""
+        self.title_notice.setText(text)
+        self.title_notice.show()
+        self._notice_timer.start(duration)
+
+    def clearTitleNotice(self):
+        """清空标题栏提示，供计时器到点后调用。"""
+        self._notice_timer.stop()
+        self.title_notice.clear()
+        self.title_notice.hide()
 
     def _createGroupBar(self, parent_layout):
         """创建分组按钮栏"""

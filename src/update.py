@@ -1,15 +1,18 @@
 """更新模块，包含更新包的下载、校验、解压、更新脚本等逻辑，以及更新对话框。"""
 
+import os
+import time
 import zipfile
 import shutil
 import subprocess
 
 import requests
 from PySide6.QtWidgets import QVBoxLayout, QHBoxLayout, QTextBrowser, QLabel, QPushButton, QProgressBar, QDialog, QApplication
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QObject, Slot
 
 from src.api import root, data_dir, logger, UPDATE, VERSION, arch, tr, messageBox, download, compareVersions, runAsync
 from src.core.md import renderMarkdown
+from src.system import moveTrash
 
 # GitHub API 对未认证的匿名请求存在频率限制，需要留意，手动更新无需额外线程
 
@@ -17,6 +20,7 @@ from src.core.md import renderMarkdown
 UPDATE_ZIP = data_dir / "update.zip"
 UPDATE_PART = UPDATE_ZIP.with_name(UPDATE_ZIP.name + ".part")  # 下载断点续传的临时文件，需一并清理
 UPDATE_DIR = data_dir / "update"
+OLD_DIR = root / "old"
 
 
 def getReleaseInfo(url=None):
@@ -77,47 +81,48 @@ def _flattenSingleDir(extract_dir):
 
 
 def writeUpdateScript():
-    """在 root 生成 update.cmd"""
-    update_cmd = root / "update.cmd"
-    # 更新失败时必须有回退，不能删光旧文件后复制失败导致程序无法启动，故采用「先备份、再替换、失败还原」策略。
-    # 备份与还原都用 robocopy，因为 xcopy 无法排除目录，会把 data 递归拷进备份目录造成死循环；robocopy 的 /XD data /XF 脚本自身 可干净排除。
-    # robocopy 退出码 0-7 为成功，>=8 为失败。删除旧文件时须排除 update.cmd 自身，否则脚本在执行中途被删会导致后续复制/启动失败，自删只保留在末尾一条命令。
+    """在 old 下生成 update.cmd。
+
+    脚本从创建起就位于 old，不需要由新程序移动正在运行的脚本，最后随 old 一起进回收站。
+    它只负责移动文件和拉起新进程：根目录旧内容移入 old，暂存的新文件移入根目录。
+    update.zip 和暂存的空目录不归脚本处理，由新版本启动后的后台流程移入 old。
+    按已确认的方案不提供版本自动回退，移动失败就停止并写错误记录，不启动新程序。"""
+    OLD_DIR.mkdir(parents=True, exist_ok=True)
+    update_cmd = OLD_DIR / "update.cmd"
+    # 参数 1 是旧进程 PID，等它真正退出、文件句柄释放后再移动；不能按映像名等待，否则另一个目录的 O 会让更新一直等下去。
+    # 脚本位于 old，必须用 %~dp0.. 定位根目录并切换过去，启动新程序时也用 /D 指定根目录，
+    # 否则新进程可能以 old 为工作目录，加载旧 DLL 或资源并把它锁住。
+    # 根目录移动排除 data 和 old：data 是用户数据且暂存目录在其中，old 是目标目录本身；
+    # 顺带排除根目录可能残留的 update.cmd，避免目标与本脚本重名。robocopy 退出码 0-7 为成功，>=8 为失败。
     content = r"""@echo off
 chcp 65001 >nul
-if exist "data\update_error.txt" del /f /q "data\update_error.txt" >nul 2>nul
+set "OLDPID=%~1"
+for %%I in ("%~dp0..") do set "ROOT=%%~fI"
+if "%OLDPID%"=="" goto ready
 :wait
-tasklist /fi "imagename eq o.exe" 2>nul | find /i "o.exe" >nul
-if not errorlevel 1 (
-    timeout /t 2 /nobreak >nul
-    goto wait
-)
-cd /d "%~dp0"
-if not exist "data\update\o.exe" (
-    echo 更新包不完整，已中止更新 > "data\update_error.txt"
-    goto finish
-)
-if exist "data\update_backup" rmdir /s /q "data\update_backup" >nul 2>nul
-robocopy "." "data\update_backup" /E /XD data /XF "%~nx0" /R:1 /W:1 /NFL /NDL /NJH /NJS >nul
-if errorlevel 8 (
-    echo 备份旧文件失败，已中止更新 > "data\update_error.txt"
-    goto finish
-)
-for /f "delims=" %%i in ('dir /b /a-d 2^>nul') do if /i not "%%i"=="data" if /i not "%%i"=="%~nx0" del /f /q "%%i" 2>nul
-for /f "delims=" %%i in ('dir /b /ad 2^>nul') do if /i not "%%i"=="data" rmdir /s /q "%%i" 2>nul
-robocopy "data\update" "." /E /R:1 /W:1 /NFL /NDL /NJH /NJS >nul
-if errorlevel 8 (
-    echo 复制新文件失败，正在还原旧版本 > "data\update_error.txt"
-    for /f "delims=" %%i in ('dir /b /a-d 2^>nul') do if /i not "%%i"=="data" if /i not "%%i"=="%~nx0" del /f /q "%%i" 2>nul
-    for /f "delims=" %%i in ('dir /b /ad 2^>nul') do if /i not "%%i"=="data" rmdir /s /q "%%i" 2>nul
-    robocopy "data\update_backup" "." /E /R:1 /W:1 /NFL /NDL /NJH /NJS >nul
-)
-rmdir /s /q "data\update" >nul 2>nul
-if exist "data\update.zip" del /f /q "data\update.zip" >nul 2>nul
-:finish
-rmdir /s /q "data\update_backup" >nul 2>nul
-start "" "o.exe"
-del /f /q "%~f0" >nul 2>nul
-exit
+tasklist /fi "PID eq %OLDPID%" /fo csv /nh 2>nul | find /i "%OLDPID%" >nul
+if errorlevel 1 goto ready
+timeout /t 1 /nobreak >nul
+goto wait
+:ready
+cd /d "%ROOT%"
+if not exist "%ROOT%\data\update\o.exe" goto noPackage
+robocopy "%ROOT%" "%ROOT%\old" /MOVE /E /XD "%ROOT%\data" "%ROOT%\old" /XF "%ROOT%\update.cmd" /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto oldFail
+robocopy "%ROOT%\data\update" "%ROOT%" /MOVE /E /XD "%ROOT%\data\update\data" "%ROOT%\data\update\old" /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto newFail
+if not exist "%ROOT%\o.exe" goto newFail
+start "" /D "%ROOT%" "%ROOT%\o.exe" update
+exit /b 0
+:noPackage
+> "%ROOT%\data\update_error.txt" echo 更新包不完整，已中止更新
+exit /b 1
+:oldFail
+> "%ROOT%\data\update_error.txt" echo 移动旧文件失败，已中止更新
+exit /b 1
+:newFail
+> "%ROOT%\data\update_error.txt" echo 移动新文件失败，已中止更新
+exit /b 1
 """
     update_cmd.write_text(content, encoding="utf-8")
     logger.info(f"已生成更新脚本 {update_cmd}")
@@ -135,6 +140,92 @@ def cleanTemp():
             shutil.rmtree(UPDATE_DIR)
     except Exception:
         logger.exception("清理临时文件时出错")
+
+
+def _moveIntoOld(target):
+    """把更新缓存移入 old；重名时追加序号，避免覆盖上一次失败残留。"""
+    try:
+        if not (target.exists() or target.is_symlink()):
+            return True
+        OLD_DIR.mkdir(parents=True, exist_ok=True)
+        dest = OLD_DIR / target.name
+        counter = 1
+        while dest.exists() or dest.is_symlink():
+            dest = OLD_DIR / f"{target.name}_{counter}"
+            counter += 1
+        shutil.move(str(target), str(dest))
+        logger.info(f"已移入 old: {target} -> {dest}")
+        return True
+    except Exception:
+        logger.exception(f"移入 old 失败: {target}")
+        return False
+
+
+def recycleUpdateOld():
+    """更新启动后的后台清理：缓存移入 old，再将 old 整体送入回收站。
+
+    返回 None 表示没有 old，无需提示；True 表示全部成功；False 表示仍有残留。
+    普通启动不会调用这里；回收失败只保留文件并返回失败，禁止永久删除兜底。"""
+    if not (OLD_DIR.exists() or OLD_DIR.is_symlink()):
+        return None
+    if OLD_DIR.is_symlink() or not OLD_DIR.is_dir():
+        # old 被换成链接或文件时不把缓存写进去，避免沿链接写到别处，只尝试回收这一项本身。
+        return bool(moveTrash(str(OLD_DIR)))
+
+    success = True
+    for target in (UPDATE_DIR, UPDATE_ZIP):
+        try:
+            if target.exists() or target.is_symlink():
+                if not _moveIntoOld(target):
+                    success = False
+        except Exception:
+            logger.exception(f"检查更新缓存失败: {target}")
+            success = False
+
+    # 启动新程序的脚本位于 old，可能还有极短时间未退出而锁住目录，失败后稍等重试。
+    recycled = False
+    for attempt in range(3):
+        if moveTrash(str(OLD_DIR)):
+            recycled = True
+            break
+        if not (OLD_DIR.exists() or OLD_DIR.is_symlink()):
+            recycled = True
+            break
+        if attempt < 2:
+            time.sleep(0.8)
+
+    if not recycled or not success:
+        logger.error("更新旧文件回收未全部成功，残留文件保持原样")
+        return False
+    return True
+
+
+class _CleanupNotifier(QObject):
+    """接收后台回收结果；绑定在主线程 QObject 上的槽会由 Qt 排队回主线程执行。"""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._window = window
+
+    @Slot(object)
+    def onDone(self, result):
+        if result is None:
+            return
+        if result:
+            self._window.showTitleNotice(tr("旧文件已移动到回收站"), 3000)
+        else:
+            self._window.showTitleNotice(tr("旧文件回收失败，仍保留在 old 目录"), 5000)
+
+    @Slot(str)
+    def onError(self, message):
+        logger.error(f"更新旧文件回收出错: {message}")
+        self._window.showTitleNotice(tr("旧文件回收失败，仍保留在 old 目录"), 5000)
+
+
+def startUpdateCleanup(parent):
+    """在主线程调用：后台清理更新残留，完成后在标题栏提示结果。"""
+    notifier = _CleanupNotifier(parent)
+    runAsync(recycleUpdateOld, on_done=notifier.onDone, on_error=notifier.onError)
 
 
 class UpdateDialog(QDialog):
@@ -353,10 +444,9 @@ class UpdateDialog(QDialog):
             return
 
         try:
-            writeUpdateScript()
-            script = str(root / "update.cmd")
+            script = str(writeUpdateScript())
             subprocess.Popen(
-                [script],
+                [script, str(os.getpid())],
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 cwd=str(root),
             )

@@ -497,6 +497,12 @@ QLabel#cpu_label {
     background: transparent;
 }
 
+QLabel#title_notice {
+    padding: 0 12px;
+    color: #8a8f98;
+    background: transparent;
+}
+
 QWidget#line_number_area {
     background-color: #26282b;
     border-right: 1px solid #383b40;

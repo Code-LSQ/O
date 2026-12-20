@@ -31,8 +31,9 @@ class EditorText(QPlainTextEdit):
         self._cached_block_count = 0
 
         doc = self.document()
-        doc.blockCountChanged.connect(self._onBlockChange)
-        doc.contentsChanged.connect(self._onContentsChanged)
+        # 按 Qt 官方 Code Editor 范例分工：块数变化只更新行号宽度，行号区重绘统一由 updateRequest 驱动
+        doc.blockCountChanged.connect(self._updateLineNumWidth)
+        self.updateRequest.connect(self._onUpdateRequest)
         self.cursorPositionChanged.connect(self._onCursorChanged)
 
         self._updateLineNumWidth(0)
@@ -55,18 +56,6 @@ class EditorText(QPlainTextEdit):
     def setZoomCallback(self, callback):
         self._zoom_callback = callback
     
-    def _onBlockChange(self, new_count: int):
-        """块数量变化时更新缓存"""
-        if new_count != self._cached_block_count:
-            self._cached_block_count = new_count
-            self._updateLineNumWidth(0)
-            self.line_number_area.update()
-
-    def _onContentsChanged(self):
-        """内容改变时更新行号区域（仅边距，不触发行号重绘）"""
-        if self.line_numbers_visible:
-            self._updateLineNumWidth(0)
-
     def wheelEvent(self, event):
         modifiers = event.modifiers()
         if modifiers & Qt.KeyboardModifier.ControlModifier:
@@ -581,7 +570,7 @@ class EditorText(QPlainTextEdit):
         super().undo()
         tab = self._parent_tab
         if tab and tab.is_modified:
-            content = self.toPlainText().rstrip('\n')
+            content = self.toPlainText()
             if content == tab._original_content:
                 tab.is_modified = False
                 tab.file_changed.emit(False)
@@ -656,22 +645,15 @@ class EditorText(QPlainTextEdit):
         if self.viewportMargins().left() != w:
             self.setViewportMargins(w, 0, 0, 0)
 
-    def _updateLineNumArea(self, rect, dy):
-        """更新行号区域"""
-        if not self.line_numbers_visible:
-            return
+    def _onUpdateRequest(self, rect, dy):
+        """视口请求重绘（滚动/内容/字体变化统一入口）。updateRequest 在布局落定后才发出，
+        同步行号区不会与文档布局赛跑，编辑（如回车）后也能拿到最终行位置"""
         if dy:
             self.line_number_area.scroll(0, dy)
         else:
             self.line_number_area.update(0, rect.y(), self.line_number_area.width(), rect.height())
         if rect.contains(self.viewport().rect()):
             self._updateLineNumWidth(0)
-
-    def scrollContentsBy(self, dx, dy):
-        """滚动内容时同步行号区域"""
-        super().scrollContentsBy(dx, dy)
-        if self.line_numbers_visible:
-            self._updateLineNumArea(self.viewport().rect(), dy)
 
     def resizeEvent(self, event):
         """窗口大小改变事件"""
@@ -710,31 +692,24 @@ class EditorText(QPlainTextEdit):
                 return
             painter = QPainter(self)
             try:
-                doc = editor.document()
-                if not doc or doc.blockCount() == 0:
-                    return
+                # 起点用 firstVisibleBlock 而非文档首块：只计算可见块，
+                # 大文件滚动时从 O(全文档) 降为 O(可见)，也不依赖视口外块的估算布局
+                block = editor.firstVisibleBlock()
                 text_color = editor.palette().color(QPalette.ColorRole.WindowText)
                 gray = qGray(text_color.rgb())
-                pen_color = QColor(gray, gray, gray, 150)
-                block = doc.begin()
-                block_number = block.blockNumber()
-                doc_cursor = QTextCursor(doc)
-                line_height = editor.fontMetrics().height()
-                while block.isValid():
-                    try:
-                        doc_cursor.setPosition(block.position())
-                        top = editor.cursorRect(doc_cursor).y()
-                        if top >= event.rect().top() - line_height and top <= event.rect().bottom() and block.isVisible():
-                            painter.setPen(pen_color)
-                            painter.drawText(0, top, self.width() - 2,
-                                            line_height,
-                                            Qt.AlignmentFlag.AlignRight, str(block_number + 1))
-                        if top > event.rect().bottom():
-                            break
-                    except Exception:
-                        break
+                painter.setPen(QColor(gray, gray, gray, 150))
+                # Qt 文档指定的坐标换算：块几何矩形平移内容偏移 = 视口坐标；
+                # 块高度包含自定义行距（setLineSpacing），不会像 fontMetrics().height() 那样错位
+                top = round(editor.blockBoundingGeometry(block)
+                                .translated(editor.contentOffset()).top())
+                bottom = top + round(editor.blockBoundingRect(block).height())
+                while block.isValid() and top <= event.rect().bottom():
+                    if block.isVisible() and bottom >= event.rect().top():
+                        painter.drawText(0, top, self.width() - 2, bottom - top,
+                                         Qt.AlignmentFlag.AlignRight, str(block.blockNumber() + 1))
                     block = block.next()
-                    block_number += 1
+                    top = bottom
+                    bottom = top + round(editor.blockBoundingRect(block).height())
             finally:
                 painter.end()
 
@@ -760,9 +735,7 @@ class EditorTab(QWidget):
         self._original_content = ""
         self._archive_type = None
         self.highlighter = None
-        self.is_markdown = False
         self._markdown_cache = LRUCache(max_size=10)
-        self.is_image = False
         self.setAcceptDrops(True)
 
 
@@ -836,7 +809,9 @@ class EditorTab(QWidget):
         if self.is_modified:
             return
         if self.text_edit.document().isModified():
-            if self.text_edit.toPlainText().rstrip('\n') != self._original_content.rstrip('\n'):
+            # 原始文本比较（不再 rstrip）：在文档末尾回车只是多出一个尾换行，
+            # rstrip 会让这次真实编辑因比较相等而漏发 file_changed 信号
+            if self.text_edit.toPlainText() != self._original_content:
                 self.is_modified = True
                 self.file_changed.emit(True)
 
@@ -858,38 +833,19 @@ class EditorTab(QWidget):
         return False
     
     def setFilePath(self, path: str):
-        """设置文件路径：初始化高亮器，检测文件类型（Markdown/图片/压缩包）"""
+        """设置文件路径：初始化高亮器，检测压缩包类型"""
         try:
             self.file_path = path
             self.setupHighlighter()
-            
+
             if path:
                 path_lower = path.lower()
-                is_markdown = any(path_lower.endswith(ext) for ext in EXTENSION["Markdown"])
-                is_image = self.isImgFile(path)
                 is_zip = any(path_lower.endswith(ext) for ext in EXTENSION["ZIP"])
                 is_tar = any(path_lower.endswith(ext) for ext in EXTENSION["TAR"])
                 self._archive_type = "zip" if is_zip else ("tar" if is_tar else None)
-            else:
-                is_markdown = False
-                is_image = False
-            
-            self.is_markdown = is_markdown
-            self._markdown_html = None
-            self.is_image = is_image
         except Exception:
             logger.exception("设置文件路径失败")
-    
-    def isImgFile(self, path: str) -> bool:
-        """检查是否为图片文件"""
-        if not path or not isinstance(path, str):
-            return False
-        try:
-            ext = path.lower()
-            return any(ext.endswith(img_ext) for img_ext in EXTENSION["IMAGE"])
-        except (AttributeError, TypeError):
-            return False
-    
+
     def toPlainText(self) -> str:
         """获取纯文本内容"""
         return self.text_edit.toPlainText()
@@ -897,8 +853,15 @@ class EditorTab(QWidget):
     def setPlainText(self, text: str):
         """设置纯文本内容"""
         self.text_edit.setPlainText(text)
-        self.is_markdown = False
         self.text_edit.setReadOnly(False)
+
+    def isEditableText(self) -> bool:
+        """当前是否为可直接写回的文本编辑视图"""
+        return (
+            self._current_mode in (ViewMode.TEXT, ViewMode.MARKDOWN)
+            and not self.text_edit.isReadOnly()
+            and not self.getHandler(ViewMode.GALLERY).is_viewing_archive_image
+        )
     
     def setupHighlighter(self):
         """设置语法高亮器"""
@@ -925,7 +888,7 @@ class EditorTab(QWidget):
 
     def markSaved(self):
         """标记当前内容为已保存的干净状态，更新原始内容快照"""
-        self._original_content = self.text_edit.toPlainText().rstrip('\n')
+        self._original_content = self.text_edit.toPlainText()
         self.is_modified = False
         self.text_edit.document().setModified(False)
 
@@ -1028,14 +991,14 @@ class EditorTab(QWidget):
         except Exception:
             logger.exception("替换换行符失败")
 
-        if content.rstrip('\n') == self._original_content.rstrip('\n') and not self.is_modified:
+        if content == self._original_content and not self.is_modified:
             return
         
         self._markdown_cache.clear()
         self.is_modified = False
 
-        # QPlainTextEdit.toPlainText() 返回的内容末尾可能多出 \n（始终至少有1个段落），
-        # 在 setContent/markSaved/_onTextChanged 中用 rstrip('\n') 消除影响
+        # 原始文本全程不做 rstrip：QPlainTextEdit 末尾的空段落忠实对应文件尾换行，
+        # 之前统一 rstrip 会导致在文档末尾回车后比较相等、漏发 file_changed 信号
         self.text_edit.blockSignals(True)
         try:
             doc = self.text_edit.document()
@@ -1051,7 +1014,7 @@ class EditorTab(QWidget):
             self.text_edit.setPlainText(content)
             # Qt 内部会对某些 Unicode 字符做规范化（如 \xa0 → 空格），
             # 从 toPlainText() 回读 _original_content 确保后续比较与 Qt 实际内容一致
-            self._original_content = self.text_edit.toPlainText().rstrip('\n')
+            self._original_content = self.text_edit.toPlainText()
             self.text_edit.document().setModified(False)
         except Exception:
             logger.exception("设置内容失败")
@@ -1082,13 +1045,22 @@ class EditorTab(QWidget):
 
         return True
 
+    def applyEdit(self, content: str):
+        """整体替换编辑器文本并同步修改状态（setPlainText 会阻塞信号，需在此补发修改信号）"""
+        if not self.isEditableText():
+            return
+        self.text_edit.setPlainText(content)
+        if content != self._original_content and not self.is_modified:
+            self.is_modified = True
+            self.file_changed.emit(True)
+
     def stripEmptyLines(self):
         """去除空行"""
         content = self.text_edit.toPlainText()
         lines = content.split('\n')
         non_empty_lines = [line for line in lines if line.strip()]
         result = '\n'.join(non_empty_lines)
-        self.text_edit.setPlainText(result)
+        self.applyEdit(result)
         return len(lines) - len(non_empty_lines)
 
     def stripLeading(self):
@@ -1096,21 +1068,21 @@ class EditorTab(QWidget):
         content = self.text_edit.toPlainText()
         lines = content.split('\n')
         stripped_lines = [line.lstrip() for line in lines]
-        self.text_edit.setPlainText('\n'.join(stripped_lines))
+        self.applyEdit('\n'.join(stripped_lines))
 
     def stripTrailing(self):
         """去除行尾空格"""
         content = self.text_edit.toPlainText()
         lines = content.split('\n')
         stripped_lines = [line.rstrip() for line in lines]
-        self.text_edit.setPlainText('\n'.join(stripped_lines))
+        self.applyEdit('\n'.join(stripped_lines))
 
     def indentLines(self):
         """行首缩进（添加4个空格）"""
         content = self.text_edit.toPlainText()
         lines = content.split('\n')
         indented_lines = ['    ' + line for line in lines]
-        self.text_edit.setPlainText('\n'.join(indented_lines))
+        self.applyEdit('\n'.join(indented_lines))
 
     def _loadArcList(self, archive_path: str):
         """加载压缩包文件列表到编辑器"""

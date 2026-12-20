@@ -958,22 +958,224 @@ if sys.platform == "win32":
             ILFree(pidl)
         return icon
 
+    class GUID(Structure):
+        """COM GUID，按 Windows 的小端内存布局保存。"""
+        _fields_ = [
+            ("Data1", c_uint32),
+            ("Data2", c_uint16),
+            ("Data3", c_uint16),
+            ("Data4", c_byte * 8),
+        ]
+
+        @classmethod
+        def fromText(cls, text):
+            import uuid
+            return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+    CLSID_FILE_OPERATION = GUID.fromText("3AD05575-8857-4850-9277-11B85BDB8E09")
+    IID_IFILE_OPERATION = GUID.fromText("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8")
+    IID_ISHELL_ITEM = GUID.fromText("43826D1E-E718-42EE-BC55-A1E261C37BFE")
+    IID_UNKNOWN = GUID.fromText("00000000-0000-0000-C000-000000000046")
+    IID_FILE_SINK = GUID.fromText("04B0F1A7-9490-44BC-96E1-2F329016607D")
+
+    # 这些函数返回 HRESULT，必须显式声明类型，避免 64 位下返回值或指针被按 32 位截断。
+    windll.ole32.CoInitializeEx.argtypes = [c_void_p, c_uint32]
+    windll.ole32.CoInitializeEx.restype = HRESULT
+    windll.ole32.CoUninitialize.argtypes = []
+    windll.ole32.CoUninitialize.restype = None
+    windll.ole32.CoCreateInstance.argtypes = [
+        POINTER(GUID), c_void_p, c_uint32, POINTER(GUID), POINTER(c_void_p),
+    ]
+    windll.ole32.CoCreateInstance.restype = HRESULT
+    windll.shell32.SHCreateItemFromParsingName.argtypes = [
+        c_wchar_p, c_void_p, POINTER(GUID), POINTER(c_void_p),
+    ]
+    windll.shell32.SHCreateItemFromParsingName.restype = HRESULT
+
+    def _callCom(ptr, index, argTypes, resultType, *args):
+        """按虚表序号调用 COM 方法，接口指针统一以 c_void_p 传入。"""
+        vtable = cast(ptr, POINTER(c_void_p))[0]
+        funcType = WINFUNCTYPE(resultType, c_void_p, *argTypes)
+        funcPtr = cast(c_void_p(vtable), POINTER(c_void_p))[index]
+        return funcType(funcPtr)(ptr, *args)
+
+    def _releaseCom(ptr):
+        """释放 COM 接口引用，空指针直接忽略。"""
+        if ptr and ptr.value:
+            _callCom(ptr, 2, [], c_ulong)
+
+    def _makeRecycleSink():
+        """构造只允许回收的 IFileOperationProgressSink。
+
+        IFileOperation 在回收不可用时会静默退化成永久删除；PreDeleteItem 的 dwFlags 不带
+        TSF_DELETE_RECYCLE_IF_POSSIBLE (0x80) 说明系统打算永久删除，此时返回 E_ABORT 中止整个操作。
+        用 ctypes 手写虚表实现 COM 回调，避免引入第三方依赖。"""
+        state = {"refCount": 1, "recycleSeen": False, "refused": False}
+        keepAlive = []
+        E_NO_INTERFACE = -2147467262
+        E_ABORT = -2147467260
+
+        def query(this, riid, ppv):
+            try:
+                data = bytes(riid.contents)
+                if data in (bytes(IID_UNKNOWN), bytes(IID_FILE_SINK)):
+                    state["refCount"] += 1
+                    if ppv:
+                        ppv[0] = this
+                    return 0
+                if ppv:
+                    ppv[0] = None
+            except Exception:
+                pass
+            return E_NO_INTERFACE
+
+        def addRef(this):
+            state["refCount"] += 1
+            return state["refCount"]
+
+        def release(this):
+            state["refCount"] = max(0, state["refCount"] - 1)
+            return state["refCount"]
+
+        def preDelete(this, flags, item):
+            if flags & 0x80:  # TSF_DELETE_RECYCLE_IF_POSSIBLE
+                state["recycleSeen"] = True
+                return 0
+            state["refused"] = True
+            return E_ABORT
+
+        def ok(*args):
+            return 0
+
+        # 顺序严格对应 IFileOperationProgressSink 的虚表：IUnknown 三个方法后是 16 个回调。
+        definitions = [
+            (HRESULT, [POINTER(GUID), POINTER(c_void_p)], query),
+            (c_ulong, [], addRef),
+            (c_ulong, [], release),
+            (HRESULT, [], ok),  # StartOperations
+            (HRESULT, [HRESULT], ok),  # FinishOperations
+            (HRESULT, [c_uint32, c_void_p, c_wchar_p], ok),  # PreRenameItem
+            (HRESULT, [c_uint32, c_void_p, c_wchar_p, HRESULT, c_void_p], ok),  # PostRenameItem
+            (HRESULT, [c_uint32, c_void_p, c_void_p, c_wchar_p], ok),  # PreMoveItem
+            (HRESULT, [c_uint32, c_void_p, c_void_p, c_wchar_p, HRESULT, c_void_p], ok),  # PostMoveItem
+            (HRESULT, [c_uint32, c_void_p, c_void_p, c_wchar_p], ok),  # PreCopyItem
+            (HRESULT, [c_uint32, c_void_p, c_void_p, c_wchar_p, HRESULT, c_void_p], ok),  # PostCopyItem
+            (HRESULT, [c_uint32, c_void_p], preDelete),
+            (HRESULT, [c_uint32, c_void_p, HRESULT, c_void_p], ok),  # PostDeleteItem
+            (HRESULT, [c_uint32, c_void_p, c_wchar_p], ok),  # PreNewItem
+            (HRESULT, [c_uint32, c_void_p, c_wchar_p, c_wchar_p, c_uint32, HRESULT, c_void_p], ok),  # PostNewItem
+            (HRESULT, [c_uint, c_uint], ok),  # UpdateProgress
+            (HRESULT, [], ok),  # ResetTimer
+            (HRESULT, [], ok),  # PauseTimer
+            (HRESULT, [], ok),  # ResumeTimer
+        ]
+
+        vtable = (c_void_p * len(definitions))()
+        for index, (resultType, argTypes, func) in enumerate(definitions):
+            callbackType = WINFUNCTYPE(resultType, c_void_p, *argTypes)
+            callback = callbackType(func)
+            keepAlive.append(callback)
+            vtable[index] = cast(callback, c_void_p).value
+        keepAlive.append(vtable)
+        obj = (c_void_p * 1)(cast(vtable, c_void_p).value)
+        keepAlive.append(obj)
+        return c_void_p(cast(obj, c_void_p).value), state, keepAlive
+
     def moveTrash(path):
+        """用 IFileOperation 把文件或文件夹移入回收站。
+
+        使用 Windows 8 起支持的 FOFX_RECYCLEONDELETE，明确要求送入回收站而不是永久删除；
+        同时关闭确认、错误和进度界面。通过进度回调在真正删除前确认系统允许回收，若会被永久删除
+        就中止。任何失败都返回 False 并保留原文件，绝不退回普通删除。
+        路径只规范化、不解析符号链接，删除目录链接时移动的是链接本身而不是目标内容。"""
+        fullPath = ""
         try:
-            path = os.path.abspath(path)
-            escaped = path.replace("'", "''")
-            result = subprocess.run(
-                ["powershell", "-Command",
-                    f"Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')"],
-                capture_output=True, text=True
-            )
-            if result.returncode == 0:
-                logger.info(f"{path} 成功移动到回收站")
+            if not path:
+                return False
+            fullPath = os.path.abspath(os.fspath(path))
+            _, tail = os.path.splitdrive(fullPath)
+            if not tail.strip("\\/"):
+                logger.error(f"拒绝移动到回收站: {fullPath}")
+                return False
+            if not os.path.lexists(fullPath):
+                logger.info(f"移动到回收站的路径不存在: {fullPath}")
+                return False
+
+            hr = windll.ole32.CoInitializeEx(None, 0x2 | 0x4)
+            if hr not in (0, 1):
+                logger.error(f"{fullPath} 移动到回收站失败，COM 初始化失败: 0x{hr & 0xffffffff:08X}")
+                return False
+            fileOp = c_void_p()
+            item = c_void_p()
+            sinkPtr, sinkState, sinkKeepAlive = _makeRecycleSink()
+            cookie = c_uint32(0)
+            try:
+                hr = windll.ole32.CoCreateInstance(
+                    byref(CLSID_FILE_OPERATION), None, 0x17,
+                    byref(IID_IFILE_OPERATION), byref(fileOp),
+                )
+                if hr != 0 or not fileOp.value:
+                    logger.error(f"{fullPath} 移动到回收站失败，创建文件操作对象失败: 0x{hr & 0xffffffff:08X}")
+                    return False
+                hr = windll.shell32.SHCreateItemFromParsingName(
+                    fullPath, None, byref(IID_ISHELL_ITEM), byref(item),
+                )
+                if hr != 0 or not item.value:
+                    logger.error(f"{fullPath} 移动到回收站失败，解析路径失败: 0x{hr & 0xffffffff:08X}")
+                    return False
+
+                # FOFX_RECYCLEONDELETE 是 Win8 引入的明确回收标志；新版 shell 优先用 FOFX_ADDUNDORECORD
+                # 记录撤销，不再混用旧的 FOF_ALLOWUNDO。FOFX_EARLYFAILURE 让任一项出错就停止，
+                # 配合 FOF_NOERRORUI 不弹系统对话框。
+                flags = (
+                    0x0010  # FOF_NOCONFIRMATION
+                    | 0x0004  # FOF_SILENT
+                    | 0x0400  # FOF_NOERRORUI
+                    | 0x20000000  # FOFX_ADDUNDORECORD
+                    | 0x00100000  # FOFX_EARLYFAILURE
+                    | 0x00080000  # FOFX_RECYCLEONDELETE
+                )
+                hr = _callCom(fileOp, 5, [c_uint32], HRESULT, flags)
+                if hr != 0:
+                    logger.error(f"{fullPath} 移动到回收站失败，设置操作标志失败: 0x{hr & 0xffffffff:08X}")
+                    return False
+                hr = _callCom(fileOp, 3, [c_void_p, POINTER(c_uint32)], HRESULT, sinkPtr, byref(cookie))
+                if hr != 0:
+                    logger.error(f"{fullPath} 移动到回收站失败，注册回收校验失败: 0x{hr & 0xffffffff:08X}")
+                    return False
+                hr = _callCom(fileOp, 18, [c_void_p, c_void_p], HRESULT, item, None)
+                if hr != 0:
+                    logger.error(f"{fullPath} 移动到回收站失败，加入删除队列失败: 0x{hr & 0xffffffff:08X}")
+                    return False
+                hr = _callCom(fileOp, 21, [], HRESULT)
+                if hr != 0:
+                    logger.error(f"{fullPath} 移动到回收站失败，执行操作失败: 0x{hr & 0xffffffff:08X}")
+                    return False
+                aborted = c_int(0)
+                hr = _callCom(fileOp, 22, [POINTER(c_int)], HRESULT, byref(aborted))
+                if hr != 0 or aborted.value:
+                    logger.error(f"{fullPath} 移动到回收站被中止: 0x{hr & 0xffffffff:08X}")
+                    return False
+                # PreDeleteItem 带回收标志说明系统会送入回收站；没有该标志时上面已经返回 E_ABORT。
+                # PostDeleteItem 的返回细节随系统版本不同，不作为成功依据；原路径是否消失才是最终确认。
+                if sinkState["refused"] or not sinkState["recycleSeen"]:
+                    logger.error(f"{fullPath} 移动到回收站失败：系统未确认可以回收，已中止以免永久删除")
+                    return False
+                # 系统可能对批量操作返回成功但个别项未处理，必须确认原路径真的消失。
+                if os.path.lexists(fullPath):
+                    logger.error(f"{fullPath} 移动到回收站失败，操作结束后原路径仍存在")
+                    return False
+                logger.info(f"{fullPath} 成功移动到回收站")
                 return True
-            logger.error(f"{path} 移动到回收站失败: {result.stderr}")
+            finally:
+                if cookie.value and fileOp.value:
+                    _callCom(fileOp, 4, [c_uint32], HRESULT, cookie.value)
+                _releaseCom(item)
+                _releaseCom(fileOp)
+                windll.ole32.CoUninitialize()
         except Exception:
-            logger.exception(f"{path} 移动到回收站失败")
-        return False
+            logger.exception(f"{fullPath or path} 移动到回收站失败")
+            return False
 
 
 elif sys.platform == "linux":

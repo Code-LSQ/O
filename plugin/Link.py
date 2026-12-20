@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt, QEventLoop
 from src.plugin import PluginBase
 from src.api import ManagePair, logger, checksum, messageBox, dialogBox, tr, runAsync
 from src.core.service import makeResultPath, makeTempPath, writeJson, readResult, removeFile
-from src.system import isAdmin, isSystemPath, launchAdmin
+from src.system import isAdmin, isSystemPath, launchAdmin, moveTrash
 
 SOURCE_NOT_EXISTS = "源路径不存在"
 SOURCE_SYMLINK = "源路径是符号链接"
@@ -385,10 +385,10 @@ class LinkManage(QDialog):
         success, err_msg = self._createSymlink(target_path, source_path, is_dir)
         if success:
             if link_backup:
-                try:
-                    os.remove(link_backup)
-                except OSError:
-                    logger.exception(f"删除旧符号链接备份失败: {link_backup}")
+                # 旧链接是新链接的恢复凭据，放到回收站而不是永久删除；
+                # 新链接已经创建成功，清理失败只保留隐藏备份，不回滚本次成功。
+                if not moveTrash(link_backup):
+                    logger.error(f"旧符号链接备份移动到回收站失败: {link_backup}")
             return True, None
 
         # 创建失败或用户取消：先把移动的文件移回，再恢复旧符号链接
@@ -435,11 +435,9 @@ class LinkManage(QDialog):
 
         # 1. 删除符号链接（如果存在）
         if os.path.islink(source_path):
-            try:
-                os.remove(source_path)
-                logger.info(f"已删除符号链接: {source_path}")
-            except Exception as e:
-                return False, f"删除符号链接失败: {e}"
+            if not moveTrash(source_path):
+                return False, f"符号链接移动到回收站失败: {source_path}"
+            logger.info(f"已移动符号链接到回收站: {source_path}")
         
         # 2. 将文件从 target_path 移回 source_path（如果 target_path 存在）
         if os.path.exists(target_path):
@@ -634,16 +632,11 @@ class LinkManage(QDialog):
                 return
 
             if messageBox(self, "确认覆盖", f"源路径存在且不是符号链接，是否删除该文件或文件夹并从目标路径恢复？\n{source_path}", 2):
-                # 先删除已存在的源路径
-                try:
-                    if os.path.isdir(source_path):
-                        shutil.rmtree(source_path)
-                    else:
-                        os.remove(source_path)
-                    logger.info(f"删除源路径: {source_path}")
-                except Exception as e:
-                    messageBox(self, "错误", f"删除源路径失败: {str(e)}", 1)
+                # 先回收已存在的源路径，回收失败就中止恢复，保留目标和源路径两边的内容。
+                if not moveTrash(source_path):
+                    messageBox(self, "错误", tr("移动到回收站失败"), 1)
                     return
+                logger.info(f"源路径已移动到回收站: {source_path}")
                 # 调用恢复操作
                 success, err_msg = self._recoverLinkOperation(source_path, target_path)
                 if success:

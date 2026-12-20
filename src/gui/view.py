@@ -5,6 +5,7 @@ import zipfile
 import hashlib
 import base64
 from pathlib import Path
+from typing import NamedTuple
 
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget, QTextBrowser
 from PySide6.QtCore import Qt, QTimer, QObject, QByteArray, QBuffer, QSize
@@ -14,44 +15,48 @@ from src.api import logger, EXTENSION, tr, fileType, sortKey, ENCODING_MAP
 from src.core.md import renderForView
 
 
+class ModeSpec(NamedTuple):
+    """查看模式声明：name 为显示名（兼作注册键），handler 为处理器类，
+    ext_keys 为适用的 EXTENSION 分组，content 表示打开时需预读文本内容"""
+    name: str
+    handler: type
+    ext_keys: tuple
+    content: bool
+
+
 class ViewMode:
-    TEXT = "文本"
-    MARKDOWN = "Markdown"
-    HEX = "十六进制"
-    IMAGE = "图像"
-    GALLERY = "图库"
-
-    ALL = [TEXT, MARKDOWN, HEX, IMAGE, GALLERY]
-
-    EXT_KEYS = {
-        MARKDOWN: ("Markdown",),
-        IMAGE: ("IMAGE",),
-        GALLERY: ("ZIP", "TAR", "ARCHIVE", "IMAGE"),
-        HEX: ("EXECUTE", "DISK"),
-    }
-
-    _HANDLERS = {}
+    # 常量与注册表（ALL/_HANDLERS/EXT_KEYS/_SPECS）由文件末尾的 _MODE_SPECS 统一派生，
+    # 新增查看模式只需在声明表追加一行，无需修改本类，也无需调用任何注册方法
+    # （处理器类名去掉 Mode 后缀即为模式常量名，如 TextMode → TEXT）
 
     @classmethod
-    def register(cls, mode, handler_cls):
-        cls._HANDLERS[mode] = handler_cls
+    def specOf(cls, mode):
+        """取模式声明描述"""
+        return cls._SPECS[mode]
+
+    @classmethod
+    def isImageMode(cls, mode):
+        """是否为图像类查看模式（图像/图库）"""
+        return mode in (cls.IMAGE, cls.GALLERY)
+
+    @classmethod
+    def isMarkdownMode(cls, mode):
+        """是否为 Markdown 预览模式"""
+        return mode == cls.MARKDOWN
 
     @classmethod
     def openFile(cls, tab, file_path):
         mode = cls.detectInitial(file_path)
         tab.view_mode = mode
         tab._current_mode = mode
-        tab.is_image = mode in (cls.IMAGE, cls.GALLERY)
-        tab.is_markdown = (mode == cls.MARKDOWN)
+        # 打开新文件即脱离压缩包内图片的查看状态，恢复各保存守卫的正常判断
+        tab.getHandler(cls.GALLERY).is_viewing_archive_image = False
         handler = tab.getHandler(mode)
-        if mode in (cls.TEXT, cls.MARKDOWN):
+        content = None
+        if cls.specOf(mode).content:
             content, encoding = readFile(file_path)
             tab.encoding = encoding
-            handler.open(tab, content=content)
-        elif mode == cls.HEX:
-            handler.open(tab, file_path=file_path)
-        else:
-            handler.open(tab, file_path=file_path)
+        handler.open(tab, file_path, content)
         return mode
 
     @classmethod
@@ -102,20 +107,17 @@ class ViewMode:
         old_handler.close(tab)
         tab._current_mode = mode
         tab.view_mode = mode
-        tab.is_image = mode in (cls.IMAGE, cls.GALLERY)
-        tab.is_markdown = (mode == cls.MARKDOWN)
-        if mode in (cls.TEXT, cls.MARKDOWN) and not tab._original_content and tab.file_path:
-            archive_type = tab._archive_type
-            if archive_type:
+        content = None
+        # 无内存内容时需从文件预读（压缩包则读条目清单）
+        if cls.specOf(mode).content and not tab._original_content and tab.file_path:
+            if tab._archive_type:
                 items = listArchive(tab.file_path)
                 content = "\n".join(item["name"] for item in items) if items else ""
                 tab.encoding = "UTF-8"
             else:
                 content, encoding = readFile(tab.file_path)
                 tab.encoding = encoding
-            new_handler.open(tab, content=content)
-        else:
-            new_handler.open(tab, tab.file_path, None)
+        new_handler.open(tab, tab.file_path, content)
         new_handler.activate(tab)
         tab.markdown_mode_changed.emit(mode == cls.MARKDOWN)
 
@@ -134,7 +136,6 @@ class ViewMode:
 
         tab.view_mode = cls.TEXT
         tab._current_mode = cls.TEXT
-        tab.is_markdown = False
         tab._markdown_cache.clear()
         gal = tab.getHandler(cls.GALLERY)
         gal.zip_image_paths = []
@@ -197,12 +198,16 @@ class MarkdownMode:
 
     def close(self, tab):
         tab._markdown_cache.clear()
+        self._removeHtmlView(tab)
+        tab.text_edit.clear()
+
+    def _removeHtmlView(self, tab):
+        """移除并销毁 Markdown 预览视图（close 与 deactivate 共用）"""
         html_view = getattr(tab, '_html_view', None)
         if html_view:
             tab.layout().removeWidget(html_view)
             html_view.deleteLater()
             tab._html_view = None
-        tab.text_edit.clear()
 
     def activate(self, tab):
         content_to_render = tab._original_content
@@ -243,11 +248,7 @@ class MarkdownMode:
 
     def deactivate(self, tab):
         tab._markdown_cache.clear()
-        html_view = getattr(tab, '_html_view', None)
-        if html_view:
-            tab.layout().removeWidget(html_view)
-            html_view.deleteLater()
-            tab._html_view = None
+        self._removeHtmlView(tab)
         tab.text_edit.show()
         tab.text_edit.setReadOnly(False)
 
@@ -318,7 +319,6 @@ class ImageMode(QObject):
         tab.text_edit.hide()
         tab.image_scroll.show()
         tab.text_edit.setLineNumbersVisible(False)
-        tab.is_image = True
 
     def openArchiveImage(self, tab, archive_path, member_name):
         content = readArchive(archive_path, member_name)
@@ -330,6 +330,8 @@ class ImageMode(QObject):
         pixmap = QPixmap.fromImage(image)
         if pixmap.isNull():
             return
+        # 标记正在查看压缩包内的图片：保存类操作据此禁止把文本写回压缩包文件
+        tab.getHandler(ViewMode.GALLERY).is_viewing_archive_image = True
         if self._label is None:
             self._label = QLabel()
             self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -409,13 +411,9 @@ class GalleryMode(QObject):
         self._gallery_layout = None
         self._gallery_base_width = 800
         self._archive_gallery = False
-        self._archive_image_names = []
         self._archive_image_cache = {}
         self._archive_image_sizes = []
         self._archive_path = ""
-        self._archive_gallery_layout = None
-        self._archive_gallery_container = None
-        self._archive_gallery_base_width = 800
         self._zoom_factor = 1.0
         self._gallery_items = []
         self._gallery_item_count = 0
@@ -435,16 +433,11 @@ class GalleryMode(QObject):
         else:
             self._enterFolderGallery(tab)
 
-    def openFolderGallery(self, tab):
-        self._enterFolderGallery(tab)
-
-    def openArchiveGallery(self, tab, archive_path):
-        self.archive_type = None
-        if fileType(archive_path, "ZIP"):
-            self.archive_type = "zip"
-        elif fileType(archive_path, "TAR"):
-            self.archive_type = "tar"
-        self._enterArcGallery(tab)
+    def openArchiveImage(self, tab, archive_path, member_name):
+        """压缩包内图片查看入口：登记压缩包类型后交由图像模式渲染单图，
+        之后切到图库模式时才能知道该按 zip 还是 tar 读取"""
+        self.archive_type = "zip" if fileType(archive_path, "ZIP") else "tar"
+        tab.getHandler(ViewMode.IMAGE).openArchiveImage(tab, archive_path, member_name)
 
     def _enterFolderGallery(self, tab):
         file_path = tab.file_path
@@ -456,6 +449,54 @@ class GalleryMode(QObject):
         image_files = self._getFolderImages(folder)
         if not image_files:
             return
+        sizes = []
+        for img_path in image_files:
+            reader = QImageReader(img_path)
+            size = reader.size()
+            sizes.append(size if size.isValid() else QSize(800, 600))
+        self._buildGallery(tab, image_files, sizes, False)
+
+    def _enterArcGallery(self, tab):
+        if self.archive_type == "zip" and not self.zip_image_paths:
+            self.zip_image_paths = listArchiveImages(tab.file_path)
+        if self.archive_type == "tar" and not self.tar_image_paths:
+            self.tar_image_paths = listArchiveImages(tab.file_path)
+
+        raw_names = self.zip_image_paths if self.archive_type == "zip" else self.tar_image_paths
+        if not raw_names:
+            return
+        # 逐项读取并探测尺寸，读取失败的条目直接跳过，保证条目与尺寸一一对齐
+        # （原先两个列表可能长度不一致，取占位高度时会越界）
+        image_names = []
+        sizes = []
+        for img_name in raw_names:
+            img_data = readArchive(tab.file_path, img_name)
+            if img_data is None:
+                continue
+            image_names.append(img_name)
+            sizes.append(self._probeImageSize(img_data))
+        if not sizes:
+            return
+        self._archive_path = tab.file_path
+        self._archive_image_cache = {}
+        self._archive_image_sizes = sizes
+        self._buildGallery(tab, image_names, sizes, True)
+
+    def _probeImageSize(self, img_data):
+        """从图片字节数据探测尺寸，失败时回退默认值"""
+        ba = QByteArray(img_data)
+        buf = QBuffer(ba)
+        try:
+            size = QImageReader(buf).size()
+        except Exception:
+            logger.exception("探测压缩包内图片尺寸失败")
+            size = QSize()
+        buf.close()
+        return size if size.isValid() else QSize(800, 600)
+
+    def _buildGallery(self, tab, items, sizes, from_archive):
+        """画廊公共建表：算高度、累计顶部偏移、建容器与占位标签，并接入滚动懒加载。
+        文件夹与压缩包两条入口的差异只剩条目来源与懒加载取图方式"""
         scroll_area = tab.image_scroll
         avail_width = scroll_area.viewport().width() - 20
         if avail_width <= 0:
@@ -463,41 +504,36 @@ class GalleryMode(QObject):
         self._gallery_view_enabled = True
         self._gallery_base_width = avail_width
         self._zoom_factor = 1.0
-        self._gallery_items = image_files
-        self._gallery_item_count = len(image_files)
+        self._gallery_items = items
+        self._gallery_item_count = len(items)
         self._gallery_loaded.clear()
         self._gallery_current_center = -1
-        self._gallery_image_heights = []
-        for img_path in image_files:
-            reader = QImageReader(img_path)
-            size = reader.size()
-            if not size.isValid():
-                size = QSize(800, 600)
-            self._gallery_image_heights.append(self._calcHeight(size))
-        self._gallery_label_tops = []
-        cum_y = 0
-        for h in self._gallery_image_heights:
-            self._gallery_label_tops.append(cum_y)
-            cum_y += h
-        self._gallery_total_height = cum_y
-        self._gallery_container = QWidget()
-        self._gallery_container.setStyleSheet("background-color: white;")
-        self._gallery_layout = QVBoxLayout(self._gallery_container)
-        self._gallery_layout.setSpacing(0)
-        self._gallery_layout.setContentsMargins(0, 0, 0, 0)
-        self._gallery_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        for i, img_path in enumerate(image_files):
+        self._updateLayoutHeights(sizes)
+        container = QWidget()
+        container.setStyleSheet("background-color: white;")
+        layout = QVBoxLayout(container)
+        layout.setSpacing(0)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        for i, item in enumerate(items):
             label = QLabel()
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setMinimumHeight(self._gallery_image_heights[i])
-            label.mousePressEvent = lambda e, p=img_path: None
-            self._gallery_layout.addWidget(label)
-        self._gallery_container.setMinimumHeight(self._gallery_total_height)
-        self._gallery_container.setCursor(Qt.CursorShape.ArrowCursor)
-        scroll_area.setCursor(Qt.CursorShape.ArrowCursor)
-        scroll_area.takeWidget()
-        scroll_area.setWidget(self._gallery_container)
-        self._gallery_container.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+            layout.addWidget(label)
+        container.setMinimumHeight(self._gallery_total_height)
+        self._gallery_container = container
+        self._gallery_layout = layout
+        self._archive_gallery = from_archive
+        if from_archive:
+            # 压缩包路径沿用原先的延后挂载时机，避开切换模式时旧容器的销毁时序
+            QTimer.singleShot(0, lambda: self._setupGalleryContainer(tab, container))
+        else:
+            scroll_area.takeWidget()
+            scroll_area.setWidget(container)
+            container.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+            scroll_area.setCursor(Qt.CursorShape.ArrowCursor)
+            container.setCursor(Qt.CursorShape.ArrowCursor)
+        # 统一安装滚轮缩放过滤器：原先压缩包图库漏装，导致其 Ctrl+滚轮缩放失效
         scroll_area.viewport().installEventFilter(self)
         self._filter_tab = tab
         self._gallery_scrollbar = scroll_area.verticalScrollBar()
@@ -506,49 +542,10 @@ class GalleryMode(QObject):
         tab.text_edit.hide()
         tab.image_scroll.show()
 
-    def _enterArcGallery(self, tab):
-        if self.archive_type == "zip" and not self.zip_image_paths:
-            self.zip_image_paths = listArchiveImages(tab.file_path)
-        if self.archive_type == "tar" and not self.tar_image_paths:
-            self.tar_image_paths = listArchiveImages(tab.file_path)
-
-        image_names = self.zip_image_paths if self.archive_type == "zip" else self.tar_image_paths
-        if not image_names:
-            return
-        self._archive_path = tab.file_path
-        self._archive_image_names = image_names
-        self._archive_image_cache = {}
-        self._archive_image_sizes = []
-        for img_name in image_names:
-            img_data = readArchive(tab.file_path, img_name)
-            if img_data is not None:
-                try:
-                    ba = QByteArray(img_data)
-                    buf = QBuffer(ba)
-                    reader = QImageReader(buf)
-                    size = reader.size()
-                    buf.close()
-                    if not size.isValid():
-                        size = QSize(800, 600)
-                except Exception:
-                    size = QSize(800, 600)
-                self._archive_image_sizes.append(size)
-        if not self._archive_image_sizes:
-            return
-        self._archive_gallery = True
-        scroll_area = tab.image_scroll
-        avail_width = scroll_area.viewport().width() - 20
-        if avail_width <= 0:
-            avail_width = 800
-        self._gallery_view_enabled = True
-        self._gallery_base_width = avail_width
-        self._zoom_factor = 1.0
-        self._gallery_items = image_names
-        self._gallery_item_count = len(image_names)
-        self._gallery_loaded.clear()
-        self._gallery_current_center = -1
+    def _updateLayoutHeights(self, sizes):
+        """按尺寸重算各图高度与累计顶部偏移，结果存入成员变量"""
         self._gallery_image_heights = []
-        for size in self._archive_image_sizes:
+        for size in sizes:
             self._gallery_image_heights.append(self._calcHeight(size))
         self._gallery_label_tops = []
         cum_y = 0
@@ -556,30 +553,6 @@ class GalleryMode(QObject):
             self._gallery_label_tops.append(cum_y)
             cum_y += h
         self._gallery_total_height = cum_y
-        container = QWidget()
-        container.setStyleSheet("background-color: white;")
-        layout = QVBoxLayout(container)
-        layout.setSpacing(0)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        for i, img_name in enumerate(image_names):
-            label = QLabel()
-            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            label.setMinimumHeight(self._gallery_image_heights[i])
-            label.mousePressEvent = lambda e, p=img_name: None
-            layout.addWidget(label)
-        container.setMinimumHeight(self._gallery_total_height)
-        self._gallery_container = container
-        self._gallery_layout = layout
-        self._archive_gallery_layout = layout
-        self._archive_gallery_container = container
-        self._archive_gallery_base_width = self._gallery_base_width
-        QTimer.singleShot(0, lambda: self._setupGalleryContainer(tab, container))
-        self._gallery_scrollbar = scroll_area.verticalScrollBar()
-        self._gallery_scrollbar.valueChanged.connect(self._onGalleryScroll)
-        QTimer.singleShot(0, self._updateGallery)
-        tab.text_edit.hide()
-        tab.image_scroll.show()
 
     def _setupGalleryContainer(self, tab, container):
         scroll_area = tab.image_scroll
@@ -608,75 +581,37 @@ class GalleryMode(QObject):
         return False
 
     def _refreshGallery(self, tab):
+        """缩放等变化后重算高度并刷新布局；文件夹模式重新探测目录，压缩包用缓存尺寸"""
         if not self._gallery_view_enabled:
             return
         if self._archive_gallery:
-            self._refreshArchive(tab)
-        elif self._gallery_container:
-            self._refreshFolder(tab)
-
-    def _refreshArchive(self, tab):
-        if not self._archive_gallery or not self._archive_gallery_container:
-            return
-        layout = self._archive_gallery_layout
-        if not layout:
-            return
-        base_width = self._gallery_base_width
-        if base_width <= 0:
-            base_width = 800
+            sizes = self._archive_image_sizes
+        else:
+            file_path = tab.file_path
+            if not file_path or not os.path.exists(file_path):
+                return
+            folder = os.path.dirname(file_path)
+            if not folder:
+                return
+            image_files = self._getFolderImages(folder)
+            if not image_files:
+                return
+            sizes = []
+            for img_path in image_files:
+                reader = QImageReader(img_path)
+                size = reader.size()
+                sizes.append(size if size.isValid() else QSize(800, 600))
         for idx in list(self._gallery_loaded):
             self._unloadGallery(idx)
         self._gallery_current_center = -1
-        self._gallery_image_heights = []
-        for size in self._archive_image_sizes:
-            self._gallery_image_heights.append(self._calcHeight(size))
-        self._gallery_label_tops = []
-        cum_y = 0
-        for h in self._gallery_image_heights:
-            self._gallery_label_tops.append(cum_y)
-            cum_y += h
-        self._gallery_total_height = cum_y
-        for i in range(layout.count()):
-            widget = layout.itemAt(i).widget()
-            if widget and i < len(self._gallery_image_heights):
-                widget.setMinimumHeight(self._gallery_image_heights[i])
-        self._archive_gallery_container.setMinimumHeight(self._gallery_total_height)
-        self._updateGallery()
-
-    def _refreshFolder(self, tab):
-        file_path = tab.file_path
-        if not file_path or not os.path.exists(file_path):
-            return
-        folder = os.path.dirname(file_path)
-        if not folder:
-            return
-        image_files = self._getFolderImages(folder)
-        if not image_files:
-            return
-        base_width = self._gallery_base_width
-        if base_width <= 0:
-            base_width = 800
-        for idx in list(self._gallery_loaded):
-            self._unloadGallery(idx)
-        self._gallery_current_center = -1
-        self._gallery_image_heights = []
-        for img_path in image_files:
-            reader = QImageReader(img_path)
-            size = reader.size()
-            if not size.isValid():
-                size = QSize(800, 600)
-            self._gallery_image_heights.append(self._calcHeight(size))
-        self._gallery_label_tops = []
-        cum_y = 0
-        for h in self._gallery_image_heights:
-            self._gallery_label_tops.append(cum_y)
-            cum_y += h
-        self._gallery_total_height = cum_y
-        for i in range(self._gallery_layout.count()):
-            widget = self._gallery_layout.itemAt(i).widget()
-            if widget and i < len(self._gallery_image_heights):
-                widget.setMinimumHeight(self._gallery_image_heights[i])
-        self._gallery_container.setMinimumHeight(self._gallery_total_height)
+        self._updateLayoutHeights(sizes)
+        if self._gallery_layout:
+            for i in range(self._gallery_layout.count()):
+                widget = self._gallery_layout.itemAt(i).widget()
+                if widget and i < len(self._gallery_image_heights):
+                    widget.setMinimumHeight(self._gallery_image_heights[i])
+        if self._gallery_container:
+            self._gallery_container.setMinimumHeight(self._gallery_total_height)
         self._updateGallery()
 
     def _exitGalleryView(self, tab):
@@ -708,19 +643,21 @@ class GalleryMode(QObject):
             self._gallery_container.deleteLater()
             self._gallery_container = None
             self._gallery_layout = None
-            self._archive_gallery_container = None
-            self._archive_gallery_layout = None
-        self._archive_image_names = []
         self._archive_image_cache = {}
         self._archive_image_sizes = []
         self._archive_path = ""
 
     def _calcHeight(self, img_size):
+        """计算图片在画廊中的实际显示高度：与 _loadGallery 一致只缩小不放大。
+        原先按占满行宽推算占位高度，而窄图实际按原尺寸显示，
+        多出的高度就成了图片上下（或左右）的空白"""
         if img_size.width() <= 0:
             return 100
         base_width = self._gallery_base_width
-        scale = base_width * self._zoom_factor / img_size.width()
-        return max(1, int(img_size.height() * scale))
+        display_width = base_width * self._zoom_factor
+        if img_size.width() > display_width:
+            return max(1, int(img_size.height() * display_width / img_size.width()))
+        return img_size.height()
 
     def _loadGallery(self, idx):
         try:
@@ -835,11 +772,24 @@ class GalleryMode(QObject):
         pass
 
 
-ViewMode.register(ViewMode.TEXT, TextMode)
-ViewMode.register(ViewMode.MARKDOWN, MarkdownMode)
-ViewMode.register(ViewMode.HEX, HexMode)
-ViewMode.register(ViewMode.IMAGE, ImageMode)
-ViewMode.register(ViewMode.GALLERY, GalleryMode)
+# 查看模式声明表：新增模式在此追加一行即可，无需任何显式注册。
+# ext_keys 为适用的 EXTENSION 分组，content 表示打开时需预读文本内容
+_MODE_SPECS = [
+    ModeSpec("文本", TextMode, (), True),
+    ModeSpec("Markdown", MarkdownMode, ("Markdown",), True),
+    ModeSpec("十六进制", HexMode, ("EXECUTE", "DISK"), False),
+    ModeSpec("图像", ImageMode, ("IMAGE",), False),
+    ModeSpec("图库", GalleryMode, ("ZIP", "TAR", "ARCHIVE", "IMAGE"), False),
+]
+
+# 由声明表派生：模式常量（处理器类名去 Mode 后缀即常量名，如 TextMode → TEXT）、
+# 模式清单 ALL、处理器注册表 _HANDLERS、扩展名映射 EXT_KEYS 与声明索引 _SPECS
+for _spec in _MODE_SPECS:
+    setattr(ViewMode, _spec.handler.__name__.removesuffix("Mode").upper(), _spec.name)
+ViewMode.ALL = [_spec.name for _spec in _MODE_SPECS]
+ViewMode._HANDLERS = {_spec.name: _spec.handler for _spec in _MODE_SPECS}
+ViewMode.EXT_KEYS = {_spec.name: _spec.ext_keys for _spec in _MODE_SPECS if _spec.ext_keys}
+ViewMode._SPECS = {_spec.name: _spec for _spec in _MODE_SPECS}
 
 
 def _listZipEntries(file_path) -> list:
@@ -1049,4 +999,3 @@ def addImageResource(doc, html):
 
     result.append(html[last_end:])
     return ''.join(result)
-
