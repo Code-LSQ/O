@@ -111,6 +111,8 @@
     "已清空收藏夹": "Favorites Cleared",
     "已清空最近记录": "Recent Files Cleared",
     "已移动到回收站": "Moved to Trash",
+    "旧文件已移动到回收站": "Old files moved to Trash",
+    "旧文件回收失败，仍保留在 old 目录": "Failed to recycle old files, they remain in the old folder",
     "已重命名为": "Renamed to",
     "打开失败": "Open Failed",
     "打开文件位置": "Open File Location",
