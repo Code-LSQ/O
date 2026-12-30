@@ -415,5 +415,22 @@
     "通知服务管理子进程失败": "Failed to notify the service management child process",
     "提权子进程未返回结果": "Elevated child process did not return a result",
     "创建符号链接失败": "Failed to create symbolic link",
-    "当前进程缺少创建符号链接的权限": "Current process lacks permission to create symbolic links"
+    "当前进程缺少创建符号链接的权限": "Current process lacks permission to create symbolic links",
+    "当前文件夹": "Current Folder",
+    "源路径": "Source Path",
+    "目标路径": "Target Path",
+    "指向": "Points to",
+    "未获取到当前文件夹": "Failed to get the current folder",
+    "保存并运行": "Save and Run",
+    "清空": "Clear",
+    "移除": "Remove",
+    "符号链接位置": "Symbolic Link Location",
+    "在文件资源管理器中打开": "Open in File Explorer",
+    "启动服务": "Start Service",
+    "停止服务": "Stop Service",
+    "请先选择共享文件夹": "Select a shared folder first",
+    "请先启动服务": "Start the service first",
+    "请先选择文件夹": "Select a folder first",
+    "文件夹不存在": "Folder does not exist",
+    "启动服务失败，请检查共享文件夹": "Failed to start the service. Check the shared folder."
 }
