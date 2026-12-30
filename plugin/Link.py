@@ -3,14 +3,14 @@ import sys
 import shutil
 from typing import Optional, Tuple
 
-from PySide6.QtWidgets import QPushButton, QDialog, QLineEdit, QFormLayout, QVBoxLayout, QHBoxLayout, QListWidgetItem
+from PySide6.QtWidgets import QPushButton, QDialog, QLineEdit, QFormLayout, QVBoxLayout, QHBoxLayout, QListWidgetItem, QLabel, QAbstractItemView
 from PySide6.QtGui import QAction
-from PySide6.QtCore import Qt, QEventLoop
+from PySide6.QtCore import Qt, QEventLoop, QTimer
 
 from src.plugin import PluginBase
-from src.api import ManagePair, logger, checksum, messageBox, dialogBox, tr, runAsync
+from src.api import ManagePair, logger, checksum, messageBox, tr, runAsync, getFilePath
 from src.core.service import makeResultPath, makeTempPath, writeJson, readResult, removeFile
-from src.system import isAdmin, isSystemPath, launchAdmin, moveTrash
+from src.system import isAdmin, isSystemPath, launchAdmin, moveTrash, explorerFolder, explorerSelected
 
 SOURCE_NOT_EXISTS = "源路径不存在"
 SOURCE_SYMLINK = "源路径是符号链接"
@@ -26,6 +26,12 @@ def resolveLinkTarget(link_path: str, target: str) -> str:
     if os.path.isabs(target):
         return target
     return os.path.normpath(os.path.join(os.path.dirname(link_path), target))
+
+def folderName(path: str) -> str:
+    """取路径末尾的文件夹名或文件名，空路径返回空字符串"""
+    if not path:
+        return ""
+    return os.path.basename(os.path.normpath(path))
 
 class LinkPlugin(PluginBase):
     
@@ -47,7 +53,20 @@ class LinkPlugin(PluginBase):
     
     def showManageDialog(self, action=None):
         self.initialize()
-        dialog = LinkManage(self.main, pairs=self.settings.get("links", []), on_save=self._onDialogSave)
+        # 主窗口在 runItem 里隐藏后焦点才回到之前的窗口，稍等再进行前台窗口判断并读取选中项
+        QTimer.singleShot(500, self._openManageDialog)
+
+    def _openManageDialog(self):
+        """读取资源管理器选中项，完成后回调打开管理窗口"""
+        explorerSelected(self._showManageDialog)
+
+    def _showManageDialog(self, source):
+        """打开管理窗口，并把资源管理器里选中的文件夹填入源路径"""
+        if source and not os.path.isdir(source):
+            logger.info(f"符号链接管理只接收文件夹，忽略选中的文件: {source}")
+            source = ""
+        dialog = LinkManage(self.main, pairs=self.settings.get("links", []),
+                            on_save=self._onDialogSave, source=source)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.show()
     
@@ -60,47 +79,216 @@ class LinkPlugin(PluginBase):
 
 class LinkManage(QDialog):
 
-    def __init__(self, parent=None, pairs=None, on_save=None):
+    def __init__(self, parent=None, pairs=None, on_save=None, source=""):
         super().__init__(parent)
         self.on_save = on_save
         self._adminLoop = None
         self._adminResult = None
         self._adminError = None
+        self._editingItem = None
+        self._nameEdited = False
         # 不再因非管理员就在标题上警告：创建符号链接那一步会自动提权（见 _runAdminLink），
         # 用户只需在操作时确认一次 UAC，平时仍以普通权限使用，标成「需要管理员权限」反而误导
         self.setWindowTitle("符号链接管理")
         self.setMinimumSize(450, 300)
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.Dialog)
+        # 置顶，用户切到资源管理器选目标文件夹后可直接回来点“当前文件夹”
+        self.setWindowFlags(
+            Qt.WindowType.Window | Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
 
         self.pair_manage = ManagePair(self, pairs=pairs, connect_signals=False)
+        # 支持拖拽调整顺序；getPairs 按当前列表顺序保存，拖拽后无需额外同步数据
+        self.pair_manage.pair_list.setDragDropMode(
+            QAbstractItemView.DragDropMode.InternalMove)
+        self.pair_manage.pair_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.pair_manage.delete_btn.setText(tr("移除"))
 
-        self.run_btn = QPushButton("运行")
         self.recover_btn = QPushButton("恢复")
         self.test_btn = QPushButton("测试")
 
+        self.name_edit = QLineEdit()
+        self.source_edit = QLineEdit(source or "")
+        self.target_edit = QLineEdit()
+        self.source_btn = QPushButton(tr("选择"))
+        self.current_btn = QPushButton(tr("当前文件夹"))
+        self.target_btn = QPushButton(tr("选择"))
+        self.save_btn = QPushButton(tr("保存并运行"))
+        self.clear_btn = QPushButton(tr("清空"))
+        self.preview_label = QLabel()
+        self.preview_label.setWordWrap(True)
+        if source:
+            self.name_edit.setText(folderName(source))
+
+        top_layout = QFormLayout()
+        top_layout.addRow(tr("名称"), self.name_edit)
+        source_layout = QHBoxLayout()
+        source_layout.addWidget(self.source_edit)
+        source_layout.addWidget(self.source_btn)
+        top_layout.addRow(tr("源路径"), source_layout)
+        target_layout = QHBoxLayout()
+        target_layout.addWidget(self.target_edit)
+        target_layout.addWidget(self.current_btn)
+        target_layout.addWidget(self.target_btn)
+        top_layout.addRow(tr("目标路径"), target_layout)
+
         main_layout = QVBoxLayout(self)
+        main_layout.addLayout(top_layout)
+        action_layout = QHBoxLayout()
+        action_layout.addWidget(self.save_btn)
+        action_layout.addWidget(self.clear_btn)
+        action_layout.addStretch()
+        main_layout.addLayout(action_layout)
+        main_layout.addWidget(self.preview_label)
         main_layout.addWidget(self.pair_manage.pair_list)
 
         button_layout = QHBoxLayout()
-        button_layout.addWidget(self.run_btn)
         button_layout.addWidget(self.recover_btn)
         button_layout.addWidget(self.test_btn)
-        button_layout.addWidget(self.pair_manage.add_btn)
-        button_layout.addWidget(self.pair_manage.edit_btn)
         button_layout.addWidget(self.pair_manage.delete_btn)
-        button_layout.addWidget(self.pair_manage.up_btn)
-        button_layout.addWidget(self.pair_manage.down_btn)
         button_layout.addStretch()
         main_layout.addLayout(button_layout)
 
-        self.run_btn.clicked.connect(self.runLink)
         self.recover_btn.clicked.connect(self.recoverLink)
         self.test_btn.clicked.connect(self.testAllLinks)
-        self.pair_manage.add_btn.clicked.connect(self.add)
-        self.pair_manage.edit_btn.clicked.connect(self.edit)
+        self.source_btn.clicked.connect(self.selectSource)
+        self.current_btn.clicked.connect(self.useCurrentFolder)
+        self.target_btn.clicked.connect(self.selectTarget)
+        self.save_btn.clicked.connect(self.saveAndRun)
+        self.clear_btn.clicked.connect(self.clearForm)
+        self.name_edit.textEdited.connect(lambda _: setattr(self, "_nameEdited", True))
+        self.source_edit.textChanged.connect(self.onSourceChanged)
+        self.target_edit.textChanged.connect(self.updatePreview)
+        self.updatePreview()
         self.pair_manage.delete_btn.clicked.connect(self.delete)
-        self.pair_manage.up_btn.clicked.connect(self.pair_manage.moveUp)
-        self.pair_manage.down_btn.clicked.connect(self.pair_manage.moveDown)
+        self.pair_manage.pair_list.itemSelectionChanged.connect(self.onSelectionChanged)
+
+    def onSelectionChanged(self):
+        """选中列表项时回填表单；取消选中时回到新建状态"""
+        selected = self.pair_manage.pair_list.selectedItems()
+        if selected:
+            item = selected[0]
+            # 同一项不重复回填，避免拖拽排序或重新选中时覆盖尚未保存的编辑
+            if item is not self._editingItem:
+                self.loadItem(item)
+        elif self._editingItem is not None:
+            self.resetForm()
+
+    def loadItem(self, item):
+        """把列表项的名称和源/目标路径回填到顶部表单，进入编辑状态"""
+        self._editingItem = item
+        # 已有项的名称视为用户已确定；改源路径时不自动覆盖名称
+        self._nameEdited = True
+        self.name_edit.setText(item.text())
+        value = item.data(Qt.ItemDataRole.UserRole) or ""
+        if "->" in value:
+            source_path, target_path = value.rsplit("->", 1)
+        else:
+            source_path, target_path = value, ""
+        self.source_edit.setText(source_path.strip())
+        self.target_edit.setText(target_path.strip())
+        self.updatePreview()
+
+    def resetForm(self):
+        """清空表单并回到新建状态（不修改列表选中状态）"""
+        self._editingItem = None
+        self._nameEdited = False
+        self.name_edit.clear()
+        self.source_edit.clear()
+        self.target_edit.clear()
+        self.updatePreview()
+
+    def clearForm(self):
+        """取消列表选中并清空表单，用于开始新增一项"""
+        self.pair_manage.pair_list.clearSelection()
+        self.pair_manage.pair_list.setCurrentItem(None)
+        self.resetForm()
+
+    def onSourceChanged(self, text):
+        """源路径变化时，在用户未手改名称前同步默认名称并刷新预览"""
+        if not self._nameEdited:
+            self.name_edit.setText(folderName(text.strip()))
+        self.updatePreview()
+
+    def updatePreview(self):
+        """刷新预览，显示符号链接位置与指向路径"""
+        source = self.source_edit.text().strip()
+        target = self.target_edit.text().strip()
+        if source:
+            source = os.path.normpath(source)
+        if target:
+            target = os.path.normpath(target)
+        self.preview_label.setText(
+            tr("符号链接位置") + "\n" + source
+            + "\n" + tr("指向") + "\n" + target)
+
+    def selectSource(self):
+        """选择源文件夹"""
+        path = getFilePath(self, tr("选择"), mode="dir")
+        if path:
+            self.source_edit.setText(os.path.normpath(path))
+
+    def selectTarget(self):
+        """选择目标文件夹，并按源路径自动拼接名称"""
+        path = getFilePath(self, tr("选择"), mode="dir")
+        if path:
+            self.setTargetFolder(path)
+
+    def useCurrentFolder(self):
+        """把资源管理器当前打开的文件夹设为目标目录"""
+        explorerFolder(self.setCurrentFolder)
+
+    def setCurrentFolder(self, folder):
+        """异步读取完成后的回调；窗口可能已关闭，忽略失效结果"""
+        try:
+            if not folder:
+                messageBox(self, "警告", tr("未获取到当前文件夹"), 1)
+                return
+            self.setTargetFolder(folder)
+        except RuntimeError:
+            logger.info("符号链接管理窗口已关闭，忽略当前文件夹读取结果")
+
+    def setTargetFolder(self, folder: str):
+        """目标路径取所选文件夹 + 源文件夹/文件名；源为空时只填所选文件夹"""
+        name = folderName(self.source_edit.text().strip())
+        self.target_edit.setText(os.path.normpath(os.path.join(folder, name) if name else folder))
+
+    def saveAndRun(self):
+        """保存顶部表单：选中项存在时更新该项，否则新增一项，并立即运行"""
+        name = self.name_edit.text().strip()
+        source = self.source_edit.text().strip()
+        target = self.target_edit.text().strip()
+
+        if not name:
+            messageBox(self, "警告", "名称不能为空", 1)
+            return
+        if not source or not target:
+            messageBox(self, "警告", "源路径和目标路径不能为空", 1)
+            return
+
+        source = os.path.normpath(os.path.expandvars(source))
+        target = os.path.normpath(os.path.expandvars(target))
+        if isSystemPath(source):
+            messageBox(self, "禁止操作", f"源路径涉及系统目录，禁止操作:\n{source}", 1)
+            return
+        if isSystemPath(target):
+            messageBox(self, "禁止操作", f"目标路径涉及系统目录，禁止操作:\n{target}", 1)
+            return
+
+        item = self._editingItem
+        if item is None:
+            item = QListWidgetItem(name)
+            self.pair_manage.pair_list.addItem(item)
+        else:
+            item.setText(name)
+        item.setData(Qt.ItemDataRole.UserRole, f"{source}->{target}")
+        # 保存后名称视为用户已确定，之后改源路径不再自动覆盖，与 loadItem 保持一致
+        self._nameEdited = True
+        # 先记录当前编辑项，setCurrentItem 触发的选中变化就不会重新回填覆盖输入
+        self._editingItem = item
+        self.pair_manage.pair_list.setCurrentItem(item)
+        item.setSelected(True)
+        if self.on_save:
+            self.on_save(self.pair_manage.getPairs())
+        self.runLink()
 
     def closeEvent(self, event):
         """对话框关闭时保存配置"""
@@ -488,28 +676,6 @@ class LinkManage(QDialog):
         else:
             return (not_exists_status, None)
 
-    def add(self):
-        name, value = self.pairDialog("添加配对")
-        if name is not None:
-            item = QListWidgetItem(name)
-            item.setData(Qt.ItemDataRole.UserRole, value)
-            self.pair_manage.pair_list.addItem(item)
-
-    def edit(self):
-        selected = self.pair_manage.pair_list.selectedItems()
-        if not selected:
-            messageBox(self, "警告", "请先选择一个要编辑的项", 1)
-            return
-        current_item = selected[0]
-
-        old_name = current_item.text()
-        old_value = current_item.data(Qt.ItemDataRole.UserRole)
-
-        name, value = self.pairDialog("编辑配对", old_name, old_value)
-        if name is not None:
-            current_item.setText(name)
-            current_item.setData(Qt.ItemDataRole.UserRole, value)
-
     def delete(self):
         selected = self.pair_manage.pair_list.selectedItems()
         if not selected:
@@ -520,57 +686,6 @@ class LinkManage(QDialog):
         if not messageBox(self, "确认删除", tr("是否确认删除配置") + " " + current_item.text()):
             row = self.pair_manage.pair_list.row(current_item)
             self.pair_manage.pair_list.takeItem(row)
-
-    def pairDialog(self, title: str, initial_name: str = "", initial_value: str = "") -> Tuple[Optional[str], Optional[str]]:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.setMinimumWidth(450)
-
-        layout = QVBoxLayout(dialog)
-        form_layout = QFormLayout()
-
-        name_edit = QLineEdit()
-        name_edit.setText(initial_name)
-        form_layout.addRow("名称", name_edit)
-
-        source_edit = QLineEdit()
-        target_edit = QLineEdit()
-        
-        if initial_value and "->" in initial_value:
-            parts = initial_value.rsplit("->", 1)
-            source_edit.setText(parts[0].strip())
-            target_edit.setText(parts[1].strip())
-
-        form_layout.addRow("源路径 (source)", source_edit)
-        form_layout.addRow("目标路径 (target)", target_edit)
-
-        layout.addLayout(form_layout)
-
-        if not dialogBox(layout, dialog):
-            return None, None
-
-        name = name_edit.text().strip()
-        source = source_edit.text().strip()
-        target = target_edit.text().strip()
-        
-        if not name:
-            messageBox(self, "警告", "名称不能为空", 1)
-            return None, None
-        if not source or not target:
-            messageBox(self, "警告", "源路径和目标路径不能为空", 1)
-            return None, None
-        
-        source = os.path.normpath(os.path.expandvars(source))
-        target = os.path.normpath(os.path.expandvars(target))
-
-        if isSystemPath(source):
-            messageBox(self, "禁止操作", f"源路径涉及系统目录，禁止操作:\n{source}", 1)
-            return None, None
-        if isSystemPath(target):
-            messageBox(self, "禁止操作", f"目标路径涉及系统目录，禁止操作:\n{target}", 1)
-            return None, None
-
-        return name, f"{source}->{target}"
 
     def runLink(self):
         result = self.getSelectedPair()

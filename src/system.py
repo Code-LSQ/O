@@ -2,17 +2,18 @@
 import os
 import re
 import sys
+import time
 import shutil
 import subprocess
 from pathlib import Path
 from functools import lru_cache
 from datetime import datetime
 
-from PySide6.QtWidgets import QFileIconProvider
-from PySide6.QtCore import QFileInfo, QUrl
+from PySide6.QtWidgets import QApplication, QFileIconProvider
+from PySide6.QtCore import QFileInfo, QUrl, QTimer, QObject, Signal
 from PySide6.QtGui import QPixmap, QImage, QIcon
 
-from src.api import APP_NAME, app_path, logger, icon_dir, Interpret, tr
+from src.api import APP_NAME, app_path, logger, icon_dir, Interpret, tr, urlToPath, runAsync
 
 # 系统目录保护名单：符号链接管理禁止操作这些目录下的路径，GUI 与提权子进程共用，Windows 用环境变量适配非标准安装，Linux/macOS 用固定标准路径。
 SYSTEM_DIRS = set()
@@ -32,7 +33,17 @@ if sys.platform == "win32":
     # 除插件外，只在这个代码块中使用 ctypes 和 winreg
     import base64
     import winreg
-    from ctypes import windll, WINFUNCTYPE, Structure, c_int, c_int32, c_uint, c_uint16, c_uint32, c_byte, c_void_p, c_wchar, c_wchar_p, c_ulong, byref, cast, POINTER, sizeof, HRESULT, memset, string_at
+    from ctypes import windll, WINFUNCTYPE, Structure, c_byte, c_int, c_int32, c_uint, c_uint16, c_uint32, c_size_t, c_void_p, c_wchar, c_wchar_p, c_ulong, byref, cast, POINTER, sizeof, HRESULT, memset, string_at
+
+    def winProto(dll, name, resultType, *argTypes):
+        """从 DLL 创建独立的带类型函数原型，不修改 windll 上全进程共享的函数对象。
+
+        windll 会缓存函数对象，给 windll.xxx.Func 设置 argtypes/restype 会影响所有调用点；
+        此前曾因为两处用了不同的 GUID 类型而在运行时抛 ArgumentError。
+        这里返回独立的原型对象，同一符号按不同用途声明多个原型也互不影响。
+        所有需要显式声明原型的 Win32/COM 函数都应通过本函数获取。
+        """
+        return WINFUNCTYPE(resultType, *argTypes)((name, dll))
 
     # 运行方式/终端/控制台   每项为 (执行命令的启动器, 开终端的启动器, 创建标志)，两者只差窗口是否随命令关闭
     # 不适合 "Windows Terminal": "wt"，已移除；写全 .exe，避免 Popen 和 ShellExecuteW 按各自规则解析
@@ -42,7 +53,10 @@ if sys.platform == "win32":
     }
 
     # CommandLineToArgvW 需要显式声明返回类型，否则 ctypes 默认按 32 位 int 处理，64 位下指针会被截断，后续 LocalFree 会失败
-    windll.shell32.CommandLineToArgvW.restype = POINTER(c_wchar_p)
+    _commandLineToArgvW = winProto(
+        windll.shell32, "CommandLineToArgvW", POINTER(c_wchar_p), c_wchar_p, POINTER(c_int))
+    # LocalFree 返回 HLOCAL，同样显式声明，避免 64 位下按 32 位处理
+    _localFree = winProto(windll.kernel32, "LocalFree", c_void_p, c_void_p)
 
     def splitArgs(args):
         """按 Windows 自身的命令行规则把参数字符串拆成独立参数。
@@ -63,7 +77,7 @@ if sys.platform == "win32":
         if not args or not args.strip():
             return []
         count = c_int()
-        argv = windll.shell32.CommandLineToArgvW("o " + args, byref(count))
+        argv = _commandLineToArgvW("o " + args, byref(count))
         if not argv:
             # 解析失败（如引号未闭合）时退回单参数，宁可参数错也不要不启动
             logger.warning(f"参数解析失败，按单个参数处理: {args}")
@@ -71,7 +85,7 @@ if sys.platform == "win32":
         try:
             return [argv[i] for i in range(1, count.value)]
         finally:
-            windll.kernel32.LocalFree(cast(argv, c_void_p))
+            _localFree(cast(argv, c_void_p))
 
     def psLiteral(text):
         """包成 PowerShell 单引号字面量（内部单引号翻倍转义）。单引号内不展开变量、不解释元字符"""
@@ -202,8 +216,8 @@ if sys.platform == "win32":
             windll.user32.MessageBoxW(None, text + "\n\n" + path, path, 0x40010)
             logger.error(f"打开文件失败: {path}, 错误码 {result}")
 
-    class ExplorerGUID(Structure):
-        """COM 的 GUID，只用于 QueryInterface / QueryService 传参，故不实现字符串解析"""
+    class GUID(Structure):
+        """Windows 的 GUID，与 uuid.UUID.bytes_le 的内存布局一致；本模块唯一的 GUID 类型"""
         _fields_ = [
             ("Data1", c_uint32),
             ("Data2", c_uint16),
@@ -211,27 +225,47 @@ if sys.platform == "win32":
             ("Data4", c_byte * 8),
         ]
 
-    def explorerGuid(data1, data2, data3, *data4):
-        """按散开的字节构造 ExplorerGUID，省去手写 8 字节数组"""
-        guid = ExplorerGUID(data1, data2, data3)
-        for i, value in enumerate(data4):
-            guid.Data4[i] = value
-        return guid
+        @classmethod
+        def fromText(cls, text):
+            """按文本构造 GUID"""
+            import uuid
+            return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
 
-    CLSID_SHELL_WINDOWS = explorerGuid(
-        0x9BA05972, 0xF6A8, 0x11CF,
-        0xA4, 0x42, 0x00, 0xA0, 0xC9, 0x0A, 0x8F, 0x39)
-    IID_SHELL_WINDOWS = explorerGuid(
-        0x85CB6900, 0x4D95, 0x11CF,
-        0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85)
-    IID_WEB_BROWSER2 = explorerGuid(
-        0xD30C1661, 0xCDAF, 0x11D0,
-        0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E)
-    IID_IDISPATCH = explorerGuid(
-        0x00020400, 0x0000, 0x0000,
-        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+    CLSID_SHELL_WINDOWS = GUID.fromText("9BA05972-F6A8-11CF-A442-00A0C90A8F39")
+    IID_SHELL_WINDOWS = GUID.fromText("85CB6900-4D95-11CF-960C-0080C7F4EE85")
+    IID_WEB_BROWSER2 = GUID.fromText("D30C1661-CDAF-11D0-8A3E-00C04FC9E26E")
+    IID_IDISPATCH = GUID.fromText("00020400-0000-0000-C000-000000000046")
     # GetIDsOfNames 与 Invoke 的 riid 参数保留未用，传全零的 IID_NULL
-    IID_NULL = explorerGuid(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    IID_NULL = GUID.fromText("00000000-0000-0000-0000-000000000000")
+    # 从资源管理器窗口的 IServiceProvider 取当前 ShellBrowser，用于匹配活动标签页
+    SID_STOP_LEVEL_BROWSER = GUID.fromText("4C96BE40-915C-11CF-99D3-00AA004AE837")
+    IID_ISHELL_BROWSER = GUID.fromText("000214E2-0000-0000-C000-000000000046")
+
+    # COM 函数原型统一在这里声明；用 winProto 生成独立原型，不修改 windll 上被全进程共享的函数对象
+    _coInitialize = winProto(windll.ole32, "CoInitialize", c_int, c_void_p)
+    _coInitializeEx = winProto(windll.ole32, "CoInitializeEx", HRESULT, c_void_p, c_uint32)
+    _coUninitialize = winProto(windll.ole32, "CoUninitialize", None)
+    _coCreateInstance = winProto(
+        windll.ole32, "CoCreateInstance", HRESULT,
+        POINTER(GUID), c_void_p, c_uint32, POINTER(GUID), POINTER(c_void_p))
+    _shCreateItem = winProto(
+        windll.shell32, "SHCreateItemFromParsingName", HRESULT,
+        c_wchar_p, c_void_p, POINTER(GUID), POINTER(c_void_p))
+    _getClipboardSequence = winProto(
+        windll.user32, "GetClipboardSequenceNumber", c_uint32)
+    _iunknownQueryService = winProto(
+        windll.shlwapi, "IUnknown_QueryService", c_int,
+        c_void_p, POINTER(GUID), POINTER(GUID), POINTER(c_void_p))
+    _findWindowEx = winProto(
+        windll.user32, "FindWindowExW", c_void_p, c_void_p, c_void_p, c_wchar_p, c_wchar_p)
+    _enumChildProc = WINFUNCTYPE(c_int, c_void_p, c_void_p)
+    _enumChildWindows = winProto(
+        windll.user32, "EnumChildWindows", c_int, c_void_p, _enumChildProc, c_void_p)
+    _selectedPoll = None
+    _selectedBusy = False
+    _selectedReader = None
+    _folderReaders = set()
+    EXPLORER_TIMEOUT_MS = 3000
 
     # vtable 槽位。COM 接口的方法在 MIDL 里按字母序排列，不能靠接口文档的列出顺序推算。
     # 写错不会报错，只会调到隔壁方法 —— 轻则莫名失败，重则触发副作用（例如误调 IShellBrowser
@@ -247,10 +281,16 @@ if sys.platform == "win32":
 
     # IWebBrowser2 的槽位一律不要猜，全部走名字（见 dispatchValue）。
     LOCALE_USER_DEFAULT = 0x400
+    DISPATCH_METHOD = 0x1
     DISPATCH_PROPERTYGET = 0x2
     VT_I4 = 3
     VT_BSTR = 8
+    VT_DISPATCH = 9
+    VT_UNKNOWN = 13
     VT_I8 = 20
+    # IShellBrowser 继承 IOleWindow；IUnknown 三个槽位之后是 GetWindow / ContextSensitiveHelp。
+    # 这是 IOleWindow 的固定槽位 3，不是按 Windows 版本推算的 IShellBrowser 扩展槽位。
+    VT_OLE_WINDOW_GET_WINDOW = 3
 
     # 资源管理器的窗口类名，用于按窗口链判断「这个句柄属不属于资源管理器」。CabinetWClass 是 Win7+ 主窗口，ExploreWClass 是更早的版本，ShellTabWindowClass 是 Win11 标签页 —— 标签页窗口的句柄与顶层框架不同，必须一并承认，否则上溯会中途断掉。
     EXPLORER_CLASSES = ("CabinetWClass", "ExploreWClass", "ShellTabWindowClass")
@@ -309,20 +349,16 @@ if sys.platform == "win32":
         """QueryInterface，成功返回接口指针，失败返回 None"""
         out = c_void_p()
         result = comMethod(ptr, VT_UNKNOWN_QUERY_INTERFACE, c_int,
-                           POINTER(ExplorerGUID), POINTER(c_void_p))(
+                           POINTER(GUID), POINTER(c_void_p))(
             ptr, byref(iid), byref(out))
         return out if result == 0 and out else None
 
-    def dispatchValue(obj, name):
-        """经 IDispatch 按「名字」取一个属性值，取不到返回 None。
+    def dispatchInvoke(obj, name, flags, args=None):
+        """经 IDispatch 按名字调用属性或方法，失败返回 None。
 
-        这是本模块访问 Shell COM 对象的唯一取值方式。不再按 vtable 槽位取 —— 实测 IWebBrowser2
-        的槽位 12 返回 S_OK 却是空值，按 _VtblGap 推算的 get_HWND(30) 更是取回了内存指针，
-        说明槽位号无从推算。而 IWebBrowser2 是有文档的 dispinterface，按名字取值完全不依赖槽位，
-        且 GetIDsOfNames / Invoke 的槽位由 COM 规范固定，不会随 Windows 版本漂移。
-
-        每次调用都重新查一次 dispid（跨进程调用各几十微秒，相对于菜单操作可忽略），
-        不做缓存，避免引入跨进程失效的状态。
+        flags 用 DISPATCH_PROPERTYGET / DISPATCH_METHOD；args 只支持整数参数
+        （FolderItems.Item 需要一个整数索引）。返回的对象接口指针所有权转交给调用方，
+        调用方必须 comRelease；BSTR 在复制成 Python 字符串后立即释放。
         """
         dispatch = comQueryInterface(obj, IID_IDISPATCH)
         if not dispatch:
@@ -335,41 +371,65 @@ if sys.platform == "win32":
             names = (c_wchar_p * 1)(wide)
             dispid = c_int()
             if comMethod(dispatch, VT_DISPATCH_GET_IDS_OF_NAMES, c_int,
-                         POINTER(ExplorerGUID), POINTER(c_wchar_p), c_uint32, c_uint32,
+                         POINTER(GUID), POINTER(c_wchar_p), c_uint32, c_uint32,
                          POINTER(c_int))(
                     dispatch, byref(IID_NULL), cast(names, POINTER(c_wchar_p)),
                     1, LOCALE_USER_DEFAULT, byref(dispid)) != 0:
-                logger.info(f"属性名未知: {name}")
+                logger.info(f"成员名未知: {name}")
                 return None
 
-            # 取属性不给参数；Invoke 的最后一个参数用于接收异常信息，不需要
-            result = Variant()
             params = DispParams()
-            if comMethod(dispatch, VT_DISPATCH_INVOKE, c_int, c_int, POINTER(ExplorerGUID),
+            argVariants = None
+            if args:
+                # DISPPARAMS 的参数按逆序存放；当前只有 FolderItems.Item 使用一个整数参数
+                argVariants = (Variant * len(args))()
+                for i, value in enumerate(args):
+                    slot = len(args) - 1 - i
+                    argVariants[slot].vt = VT_I4
+                    argVariants[slot].value = int(value)
+                params.args = cast(argVariants, c_void_p)
+                params.argCount = len(args)
+
+            result = Variant()
+            if comMethod(dispatch, VT_DISPATCH_INVOKE, c_int, c_int, POINTER(GUID),
                          c_uint32, c_uint16, POINTER(DispParams), POINTER(Variant),
                          c_void_p, POINTER(c_uint16))(
                     dispatch, dispid, byref(IID_NULL), LOCALE_USER_DEFAULT,
-                    DISPATCH_PROPERTYGET, byref(params), byref(result),
+                    flags, byref(params), byref(result),
                     None, None) != 0:
-                logger.info(f"取属性失败: {name}")
+                logger.info(f"调用成员失败: {name}")
                 return None
 
-            try:
-                if result.vt == VT_BSTR and result.value:
+            if result.vt == VT_BSTR and result.value:
+                try:
                     return cast(result.value, c_wchar_p).value
-                if result.vt == VT_I8:
-                    # VT_I8 在 x64 下直接放在联合体里。HWND 就是这么取到的 ——
-                    # 实测值是干净的 0x209A6，而按槽位推算取回的是 42 位内存指针。
-                    return int(result.value or 0)
-                if result.vt == VT_I4:
-                    return int(result.value or 0) & 0xFFFFFFFF
-                return None
-            finally:
-                # BSTR / IDispatch 都要还回去，否则每次调用都漏一份
-                if result.vt in (VT_BSTR, 9) and result.value:
+                finally:
                     windll.oleaut32.VariantClear(byref(result))
+            if result.vt in (VT_DISPATCH, VT_UNKNOWN) and result.value:
+                # 对象引用随返回值一起转交；这里不能清空 VARIANT，否则会把要返回的接口释放掉
+                return c_void_p(result.value)
+            if result.vt == VT_I8:
+                # VT_I8 在 x64 下直接放在联合体里。HWND 就是这么取到的 ——
+                # 实测值是干净的 0x209A6，而按槽位推算取回的是 42 位内存指针。
+                return int(result.value or 0)
+            if result.vt == VT_I4:
+                return int(result.value or 0) & 0xFFFFFFFF
+            return None
         finally:
             comRelease(dispatch)
+
+    def dispatchValue(obj, name):
+        """经 IDispatch 按「名字」取一个属性值，取不到返回 None。
+
+        这是本模块访问 Shell COM 对象的基础方式。不再按 vtable 槽位取 —— 实测 IWebBrowser2
+        的槽位 12 返回 S_OK 却是空值，按 _VtblGap 推算的 get_HWND(30) 更是取回了内存指针，
+        说明槽位号无从推算。而 IWebBrowser2 是有文档的 dispinterface，按名字取值完全不依赖槽位，
+        且 GetIDsOfNames / Invoke 的槽位由 COM 规范固定，不会随 Windows 版本漂移。
+
+        每次调用都重新查一次 dispid（跨进程调用各几十微秒，相对于菜单操作可忽略），
+        不做缓存，避免引入跨进程失效的状态。
+        """
+        return dispatchInvoke(obj, name, DISPATCH_PROPERTYGET)
 
     def windowClass(hwnd):
         """取窗口类名，失败返回空串"""
@@ -415,6 +475,47 @@ if sys.platform == "win32":
                 return None
             current = parent
         return None
+
+    def findChildWindow(parent, className):
+        """取 parent 下第一个指定类名的后代窗口，找不到返回 0。"""
+        child = _findWindowEx(parent, 0, className, None)
+        if child:
+            return child
+        found = 0
+
+        def collect(hwnd, _):
+            nonlocal found
+            if windowClass(hwnd) == className:
+                found = hwnd or 0
+                return 0
+            return 1
+
+        _enumChildWindows(parent, _enumChildProc(collect), 0)
+        return found
+
+    def shellBrowserWindow(window):
+        """取 ShellWindows 项的 IShellBrowser.GetWindow() 窗口句柄，失败返回 0。
+
+        通过 IUnknown_QueryService 从 InternetExplorer 的 IDispatch 取 IShellBrowser，
+        再调 IOleWindow::GetWindow。IShellBrowser 继承 IOleWindow，GetWindow 是 IOleWindow
+        的固定槽位 3（IUnknown 三个槽位之后），不是按 Windows 版本推算的扩展槽位。
+        """
+        shell_browser = c_void_p()
+        try:
+            result = _iunknownQueryService(
+                window, byref(SID_STOP_LEVEL_BROWSER), byref(IID_ISHELL_BROWSER),
+                byref(shell_browser))
+            if result != 0 or not shell_browser:
+                return 0
+            hwnd = c_void_p()
+            result = comMethod(shell_browser, VT_OLE_WINDOW_GET_WINDOW, c_int,
+                               POINTER(c_void_p))(shell_browser, byref(hwnd))
+            return (hwnd.value or 0) if result == 0 else 0
+        except Exception:
+            logger.exception("获取资源管理器标签页句柄失败")
+            return 0
+        finally:
+            comRelease(shell_browser)
 
     def visibleExplorerWindows():
         """枚举所有可见的顶层资源管理器窗口，返回句柄列表。
@@ -462,8 +563,8 @@ if sys.platform == "win32":
 
         return sameRoot[0]
 
-    def explorerFolder():
-        """取 Windows 文件资源管理器当前所在文件夹，取不到返回 None。
+    def readExplorerFolder():
+        """同步读取 Windows 文件资源管理器当前所在文件夹，取不到返回 None。
 
         走 IShellWindows -> Item -> IWebBrowser2 的 LocationURL，拿到形如
         file:///C:/Li/Temp 的 URL 再转成本地路径。全程经 IDispatch 按名字取值。
@@ -478,15 +579,13 @@ if sys.platform == "win32":
         不采用「取第一个能拿到目录的窗口」那种碰运气策略：调用方是 O 的菜单，触发时前台往往是
         O 自己或调用它的程序，碰运气会在多窗口下静默取错目录。
 
-        任何一步失败都返回 None 并记日志，不向上抛异常 —— 调用方（如打开终端）不应因取不到目录而失败。
+        任何一步失败都返回 None 并记日志，不向上抛异常。Shell COM 必须在已初始化 COM 的
+        后台线程中调用（见 folderInThread），不要在 Qt 主线程直接同步调用。
         """
         shell_windows = None
         try:
-            # O 自己可能没初始化过 COM，这里代它初始化；失败一般意味着此前已初始化过，可继续
-            windll.ole32.CoInitialize(None)
-
             shell_windows = c_void_p()
-            result = windll.ole32.CoCreateInstance(
+            result = _coCreateInstance(
                 byref(CLSID_SHELL_WINDOWS), None, 0x17,   # 0x17 = CLSCTX_ALL
                 byref(IID_SHELL_WINDOWS), byref(shell_windows))
             if result != 0 or not shell_windows:
@@ -522,9 +621,15 @@ if sys.platform == "win32":
                         if not url:
                             continue
                         # LocationURL 给出的是 file:///C:/Li/Temp 形式，中文与空格会按百分号编码，
-                        # 交给 QUrl 解码比手写 unquote 可靠（它同时处理盘符与 UNC 两种形式）
-                        path = QUrl(url).toLocalFile()
-                        if not path:
+                        # 交给 QUrl 解码比手写 unquote 可靠（它同时处理盘符与 UNC 两种形式）；
+                        # 再用 urlToPath 统一成系统路径分隔符，避免和后续 os.path.join 拼出混合斜杠。
+                        # 必须先确认是本地文件 URL：urlToPath 对非本地 URL 会回退到 url.path()，
+                        # 空路径经 normpath 还会变成 "."，直接调用会把浏览器/虚拟 Shell 窗口当成目录。
+                        parsed = QUrl(url)
+                        if not parsed.isLocalFile():
+                            continue
+                        path = urlToPath(parsed)
+                        if not path or not os.path.isabs(path):
                             continue
                         handle = dispatchValue(browser, "HWND")
                         # 该视图自身的窗口也要上溯：ShellWindows 给的多半是标签页/视图句柄，
@@ -573,6 +678,435 @@ if sys.platform == "win32":
         finally:
             comRelease(shell_windows)
 
+    def folderInThread():
+        """在后台线程以 STA 初始化 COM 后读取资源管理器当前文件夹。"""
+        hr = _coInitialize(None)
+        if hr not in (0, 1):
+            logger.warning(f"后台读取当前文件夹：线程 COM 初始化失败: 0x{hr & 0xffffffff:08X}")
+            return None
+        try:
+            return readExplorerFolder()
+        finally:
+            _coUninitialize()
+
+    class FolderReader(QObject):
+        """把后台读取的当前文件夹排队回主线程，并保证回调只触发一次。"""
+
+        resultReady = Signal(object)
+        failed = Signal(str)
+
+        def __init__(self, callback):
+            super().__init__()
+            self.callback = callback
+            self._finished = False
+            self.resultReady.connect(self.onResult)
+            self.failed.connect(self.onFailed)
+
+        def start(self):
+            runAsync(
+                folderInThread,
+                on_done=self.resultReady.emit,
+                on_error=self.failed.emit,
+            )
+
+        def finish(self, path):
+            if self._finished:
+                return
+            self._finished = True
+            _folderReaders.discard(self)
+            self.callback(path)
+
+        def onResult(self, path):
+            self.finish(path)
+
+        def onFailed(self, message):
+            logger.warning(f"后台读取资源管理器当前文件夹失败: {message}")
+            self.finish(None)
+
+    def explorerFolder(callback):
+        """异步取 Windows 文件资源管理器当前所在文件夹，通过 callback(path) 在主线程返回；取不到回调 None。
+
+        Shell COM 在后台 STA 线程执行，避免阻塞 Qt 主线程；结果经 QObject 信号回主线程。
+        超过 3 秒仍未返回时按取不到处理，避免调用方一直等待。
+        """
+        reader = FolderReader(callback)
+        _folderReaders.add(reader)
+        QTimer.singleShot(EXPLORER_TIMEOUT_MS, lambda: reader.finish(None))
+        try:
+            reader.start()
+        except Exception:
+            logger.exception("启动资源管理器当前文件夹读取失败")
+            reader.finish(None)
+
+    def explorerSelectedItems(foreground=None):
+        """取前台资源管理器当前标签页选中的文件/文件夹路径，失败返回 None。
+
+        主路径与 Quicker 的 GetSelectedFilesStep 一致：ShellWindows → IWebBrowser2.Document →
+        IShellFolderViewDual2.SelectedItems()。SelectedItems、FolderItems 等通过 IDispatch
+        按名字调用，不手算其 dispinterface 槽位；只有 IShellBrowser.GetWindow 使用 IOleWindow
+        的固定槽位 3（见 shellBrowserWindow）。成功时返回路径列表（可能为空），失败返回 None，
+        以便调用方区分“确实没有选中项”和“接口不可用”。调用线程需已初始化 COM；
+        foreground 由调用方在切走焦点前捕获，避免后台读取期间前台已经变化。
+        """
+        shell_windows = None
+        try:
+            shell_windows = c_void_p()
+            result = _coCreateInstance(
+                byref(CLSID_SHELL_WINDOWS), None, 0x17,
+                byref(IID_SHELL_WINDOWS), byref(shell_windows))
+            if result != 0 or not shell_windows:
+                logger.warning(f"获取资源管理器选中项失败，无法创建 ShellWindows: {result}")
+                return None
+
+            if foreground is None:
+                foreground = windll.user32.GetForegroundWindow()
+            foreground_root = explorerRootWindow(foreground)
+            if not foreground_root:
+                return None
+            active_tab = findChildWindow(foreground_root, "ShellTabWindowClass")
+
+            count = c_int()
+            comMethod(shell_windows, VT_SHELL_WINDOWS_COUNT, c_int, POINTER(c_int))(
+                shell_windows, byref(count))
+            item = comMethod(shell_windows, VT_SHELL_WINDOWS_ITEM, c_int,
+                             POINTER(Variant), POINTER(c_void_p))
+
+            candidates = []
+            for index in range(count.value):
+                window = c_void_p()
+                variant = Variant()
+                variant.vt = VT_I4
+                variant.value = index
+                if item(shell_windows, byref(variant), byref(window)) != 0 or not window:
+                    continue
+                try:
+                    browser = comQueryInterface(window, IID_WEB_BROWSER2)
+                    if not browser:
+                        continue
+                    try:
+                        handle = dispatchValue(browser, "HWND") or 0
+                        root = explorerRootWindow(handle) if handle else None
+                        # 只看属于当前前台资源管理器框架的项，不能退化成集合里的第一个
+                        if not root or root != foreground_root:
+                            continue
+                        candidates.append({
+                            "index": index,
+                            "root": root,
+                            "name": dispatchValue(browser, "LocationName") or "",
+                            "tab": shellBrowserWindow(window),
+                        })
+                    finally:
+                        comRelease(browser)
+                finally:
+                    comRelease(window)
+
+            if not candidates:
+                logger.info("未能从当前资源管理器窗口取到选中项候选")
+                return None
+
+            # 多标签必须按真实标签页窗口匹配，不能按集合顺序；GetWindow 不可用时才退回标题消歧
+            chosen = None
+            if active_tab:
+                for candidate in candidates:
+                    if candidate["tab"] == active_tab:
+                        chosen = candidate
+                        break
+            if chosen is None:
+                chosen = pickByRoot(candidates, foreground_root)
+            if not chosen:
+                return None
+
+            # 重新取一次选中的 ShellWindows 项，避免持有上一步候选的 COM 指针
+            window = c_void_p()
+            variant = Variant()
+            variant.vt = VT_I4
+            variant.value = chosen["index"]
+            if item(shell_windows, byref(variant), byref(window)) != 0 or not window:
+                return None
+            try:
+                view = dispatchValue(window, "Document")
+                if not view:
+                    logger.info("未能取到资源管理器的 Document")
+                    return None
+                try:
+                    items = dispatchInvoke(view, "SelectedItems", DISPATCH_METHOD)
+                    if not items:
+                        return None
+                    try:
+                        total = dispatchValue(items, "Count")
+                        # 防御异常/错误返回值被当成超大数量后长时间循环，冻结界面
+                        if not isinstance(total, int) or total < 0 or total > 100000:
+                            logger.warning(f"读取资源管理器选中项数量失败: {total!r}")
+                            return None
+                        paths = []
+                        for selected_index in range(total):
+                            folder_item = dispatchInvoke(
+                                items, "Item", DISPATCH_METHOD, [selected_index])
+                            if not folder_item:
+                                continue
+                            try:
+                                path = dispatchValue(folder_item, "Path")
+                            finally:
+                                comRelease(folder_item)
+                            if isinstance(path, str) and path:
+                                paths.append(path)
+                            else:
+                                logger.info(f"选中项 {selected_index} 没有本地文件系统路径")
+                        return paths
+                    finally:
+                        comRelease(items)
+                finally:
+                    comRelease(view)
+            finally:
+                comRelease(window)
+        except Exception:
+            logger.exception("获取资源管理器选中项失败")
+            return None
+        finally:
+            comRelease(shell_windows)
+
+    def selectedItemsInThread(foreground):
+        """在后台线程以 STA 初始化 COM 后读取选中项，避免 Shell COM 阻塞 GUI 线程。"""
+        hr = _coInitialize(None)
+        if hr not in (0, 1):
+            logger.warning(f"后台读取选中项：线程 COM 初始化失败: 0x{hr & 0xffffffff:08X}")
+            return None
+        try:
+            return explorerSelectedItems(foreground)
+        finally:
+            _coUninitialize()
+
+    class SelectedReader(QObject):
+        """将后台 Shell COM 结果排队回主线程，再交给回调处理。"""
+
+        resultReady = Signal(object)
+        failed = Signal(str)
+
+        def __init__(self, foreground, foregroundRoot, callback):
+            super().__init__()
+            self.foreground = foreground
+            self.foregroundRoot = foregroundRoot
+            self.callback = callback
+            self._active = True
+            self.resultReady.connect(self.onResult)
+            self.failed.connect(self.onFailed)
+
+        def start(self):
+            runAsync(
+                lambda: selectedItemsInThread(self.foreground),
+                on_done=self.resultReady.emit,
+                on_error=self.failed.emit,
+            )
+
+        def stopWaiting(self):
+            """使本次读取失效；只有仍是当前有效请求时才返回 True"""
+            global _selectedReader
+            if not self._active:
+                return False
+            self._active = False
+            if _selectedReader is self:
+                _selectedReader = None
+            return True
+
+        def onResult(self, paths):
+            if not self.stopWaiting():
+                return
+            _handleSelectedResult(paths, self.callback, self.foregroundRoot)
+
+        def onFailed(self, message):
+            if not self.stopWaiting():
+                return
+            logger.warning(f"后台读取资源管理器选中项失败: {message}")
+            _handleSelectedResult(None, self.callback, self.foregroundRoot)
+
+        def onTimeout(self):
+            """后台读取超时后按主路径失败处理，并忽略随后到达的结果"""
+            global _selectedBusy
+            if not self.stopWaiting():
+                return
+            logger.info("后台读取资源管理器选中项超时，改用 Ctrl+C 兜底")
+            try:
+                _handleSelectedResult(None, self.callback, self.foregroundRoot)
+            except Exception:
+                logger.exception("处理资源管理器选中项超时结果失败")
+                if _selectedBusy:
+                    _selectedBusy = False
+                    self.callback("")
+
+    def _handleSelectedResult(paths, callback, foregroundRoot):
+        """在主线程处理 Shell COM 结果：成功则回调，失败/为空则转 Ctrl+C 兜底。"""
+        global _selectedBusy, _selectedPoll
+        if paths is not None:
+            if len(paths) == 1 and os.path.exists(paths[0]):
+                logger.info(f"通过 Shell COM 获取资源管理器选中项: {paths[0]}")
+                _selectedBusy = False
+                callback(paths[0])
+                return
+            if len(paths) == 1:
+                logger.info(f"资源管理器选中的不是文件或文件夹: {paths[0]}")
+                _selectedBusy = False
+                callback("")
+                return
+            if len(paths) > 1:
+                logger.info(f"资源管理器选中项数量为 {len(paths)}，无法确定源路径")
+                _selectedBusy = False
+                callback("")
+                return
+            # 主路径成功但没有选中项：可能是特殊视图，继续用 Ctrl+C 兜底
+            logger.info("Shell COM 未取得资源管理器选中项，改用 Ctrl+C 兜底")
+
+        # 后台读取期间用户可能切换窗口；发送按键前确认前台仍是同一个资源管理器
+        currentRoot = explorerRootWindow(windll.user32.GetForegroundWindow())
+        if not currentRoot or currentRoot != foregroundRoot:
+            logger.info("前台资源管理器窗口已变化，取消 Ctrl+C 兜底")
+            _selectedBusy = False
+            callback("")
+            return
+
+        try:
+            clipboard = QApplication.clipboard()
+            # 模拟按键期间让全局快捷键监听忽略这些事件，与 src/core/input.py 的 _doCopy 一致，
+            # 避免 Ctrl+C 被用户绑定的快捷键误触发；保存旧值，结束后恢复而不是无条件置 False
+            from src.core.input import GlobalHotkeyListener
+            oldPasting = GlobalHotkeyListener._is_pasting
+            GlobalHotkeyListener._is_pasting = True
+            try:
+                # 局部导入 pynput，避免不使用该功能时也加载它
+                from pynput.keyboard import Controller, Key
+                keyboard = Controller()
+                # 发送前取序列号，之后只要变化就说明这次 Ctrl+C 生效
+                sequence = _getClipboardSequence()
+                ctrlPressed = False
+                cPressed = False
+                try:
+                    keyboard.press(Key.ctrl)
+                    ctrlPressed = True
+                    keyboard.press("c")
+                    cPressed = True
+                    keyboard.release("c")
+                    cPressed = False
+                    keyboard.release(Key.ctrl)
+                    ctrlPressed = False
+                finally:
+                    # 异常时也要尽量释放按键，避免 Ctrl 留在按下状态影响后续鼠标/键盘操作
+                    if cPressed:
+                        try:
+                            keyboard.release("c")
+                        except Exception:
+                            logger.exception("释放 C 键失败")
+                    if ctrlPressed:
+                        try:
+                            keyboard.release(Key.ctrl)
+                        except Exception:
+                            logger.exception("释放 Ctrl 键失败")
+            except Exception:
+                GlobalHotkeyListener._is_pasting = oldPasting
+                raise
+        except Exception:
+            logger.exception("获取资源管理器选中项失败")
+            _selectedBusy = False
+            callback("")
+            return
+
+        _selectedPoll = {
+            "sequence": sequence,
+            "deadline": time.monotonic() + 1.0,
+            "clipboard": clipboard,
+            "oldPasting": oldPasting,
+            "callback": callback,
+        }
+        QTimer.singleShot(50, _pollExplorerSelected)
+
+    def explorerSelected(callback):
+        """取 Windows 资源管理器当前选中的单个文件或文件夹，异步通过 callback(path) 返回，取不到返回空字符串。
+
+        主路径在后台 STA 线程通过 Shell COM 的 IShellFolderViewDual2.SelectedItems() 读取，
+        不阻塞 GUI 线程、不修改剪贴板、不模拟键盘输入；主路径失败、没有选中项或特殊视图时，
+        才回退到主线程的模拟 Ctrl+C（异步轮询剪贴板）。只在当前前台根窗口确实属于资源管理器时
+        才执行：主窗口隐藏后焦点不一定回到资源管理器，盲发 Ctrl+C 可能中断其他程序。
+        Ctrl+C 兜底会覆盖剪贴板；用 GetClipboardSequenceNumber 判断这次复制是否真的发生，
+        避免复制未生效时把剪贴板里此前残留的文件夹误当成当前选中项。
+        只有恰好选中一个本地文件或文件夹时才返回它的路径，其他情况均返回空字符串。
+        超过 3 秒仍未返回时按主路径失败处理，转入 Ctrl+C 兜底；超时后迟到的结果会被忽略。
+        """
+        global _selectedBusy, _selectedReader
+        if _selectedBusy:
+            logger.info("已在进行资源管理器选中项读取，忽略重复请求")
+            callback("")
+            return
+        if QApplication.instance() is None:
+            logger.info("获取资源管理器选中项失败：Qt 应用尚未创建")
+            callback("")
+            return
+        # 主窗口隐藏后焦点可能回到任意程序，只在前台根窗口属于资源管理器时才执行
+        foreground = windll.user32.GetForegroundWindow()
+        foregroundRoot = explorerRootWindow(foreground)
+        if not foregroundRoot:
+            logger.info("获取资源管理器选中项失败：前台根窗口不是资源管理器")
+            callback("")
+            return
+
+        # Shell COM 是跨进程调用，不能在 Qt 主线程同步等待，否则整个界面会无响应
+        _selectedBusy = True
+        reader = SelectedReader(foreground, foregroundRoot, callback)
+        _selectedReader = reader
+        try:
+            reader.start()
+            QTimer.singleShot(EXPLORER_TIMEOUT_MS, reader.onTimeout)
+        except Exception:
+            reader.stopWaiting()
+            _selectedReader = None
+            _selectedBusy = False
+            logger.exception("启动资源管理器选中项读取失败")
+            callback("")
+
+    def _pollExplorerSelected():
+        """异步轮询剪贴板序列号，复制生效或超时后结束并回调结果"""
+        state = _selectedPoll
+        if state is None:
+            return
+        try:
+            if _getClipboardSequence() != state["sequence"]:
+                mime = state["clipboard"].mimeData()
+                urls = mime.urls() if mime and mime.hasUrls() else []
+                path = ""
+                if len(urls) != 1:
+                    logger.info(f"资源管理器选中项数量为 {len(urls)}，无法确定源路径")
+                elif not urls[0].isLocalFile():
+                    logger.info("资源管理器选中的不是本地路径")
+                else:
+                    candidate = urlToPath(urls[0])
+                    if candidate and os.path.exists(candidate):
+                        path = candidate
+                        logger.info(f"获取资源管理器选中项: {path}")
+                    else:
+                        logger.info(f"资源管理器选中的不是文件或文件夹: {candidate}")
+                _finishExplorerSelected(path)
+                return
+            if time.monotonic() >= state["deadline"]:
+                logger.info("模拟 Ctrl+C 后剪贴板没有变化，未能取得资源管理器选中项")
+                _finishExplorerSelected("")
+                return
+        except Exception:
+            logger.exception("获取资源管理器选中项失败")
+            _finishExplorerSelected("")
+            return
+        QTimer.singleShot(50, _pollExplorerSelected)
+
+    def _finishExplorerSelected(path):
+        """结束本次读取：恢复快捷键抑制状态，再通过回调返回结果"""
+        global _selectedPoll, _selectedBusy
+        state = _selectedPoll
+        if state is None:
+            return
+        _selectedPoll = None
+        _selectedBusy = False
+        try:
+            from src.core.input import GlobalHotkeyListener
+            GlobalHotkeyListener._is_pasting = state["oldPasting"]
+        finally:
+            state["callback"](path)
+
     def activateWindow(name):
         windll.user32.SetForegroundWindow(int(name))
 
@@ -603,21 +1137,11 @@ if sys.platform == "win32":
         ]
 
     # 显式声明原型：句柄在 64 位下是指针，未声明 argtypes 时 ctypes 会按 32 位 int 处理
-    _shellExecuteEx = windll.shell32.ShellExecuteExW
-    _shellExecuteEx.argtypes = [POINTER(ShellExecuteInfo)]
-    _shellExecuteEx.restype = c_int
-    _waitProcess = windll.kernel32.WaitForSingleObject
-    _waitProcess.argtypes = [c_void_p, c_uint32]
-    _waitProcess.restype = c_uint32
-    _exitCode = windll.kernel32.GetExitCodeProcess
-    _exitCode.argtypes = [c_void_p, POINTER(c_uint32)]
-    _exitCode.restype = c_int
-    _closeHandle = windll.kernel32.CloseHandle
-    _closeHandle.argtypes = [c_void_p]
-    _closeHandle.restype = c_int
-    _terminateProcess = windll.kernel32.TerminateProcess
-    _terminateProcess.argtypes = [c_void_p, c_uint]
-    _terminateProcess.restype = c_int
+    _shellExecuteEx = winProto(windll.shell32, "ShellExecuteExW", c_int, POINTER(ShellExecuteInfo))
+    _waitProcess = winProto(windll.kernel32, "WaitForSingleObject", c_uint32, c_void_p, c_uint32)
+    _exitCode = winProto(windll.kernel32, "GetExitCodeProcess", c_int, c_void_p, POINTER(c_uint32))
+    _closeHandle = winProto(windll.kernel32, "CloseHandle", c_int, c_void_p)
+    _terminateProcess = winProto(windll.kernel32, "TerminateProcess", c_int, c_void_p, c_uint)
 
     ADMIN_TIMEOUT_MS = 30000   # 等待提权子进程的上限，避免子进程挂起后后台线程无限等待
 
@@ -800,14 +1324,6 @@ if sys.platform == "win32":
         logger.info(f"右键菜单已{'注册' if enabled else '移除'}")
         return True
 
-    class IconGUID(Structure):
-        _fields_ = [
-            ("Data1", c_uint32),
-            ("Data2", c_uint16),
-            ("Data3", c_uint16),
-            ("Data4", c_byte * 8)
-        ]
-
     class SHFILEINFO(Structure):
         _fields_ = [
             ("hIcon", c_void_p),
@@ -835,10 +1351,21 @@ if sys.platform == "win32":
     SHIL_JUMBO = 0x4
     SHGFI_SYSICONINDEX = 0x4000
 
-    IID_IImageList = IconGUID(
-        0x46EB5926, 0x582E, 0x4017,
-        (0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50)
-    )
+    IID_IImageList = GUID.fromText("46EB5926-582E-4017-9FDF-E8998DAA0950")
+
+    # 图标相关 Win32 原型；SHGetFileInfoW 有路径和 PIDL 两种入参，各自声明独立原型
+    _shGetImageList = winProto(
+        windll.shell32, "SHGetImageList", HRESULT, c_int, POINTER(GUID), POINTER(c_void_p))
+    _shParseDisplayName = winProto(
+        windll.shell32, "SHParseDisplayName", HRESULT,
+        c_wchar_p, c_void_p, POINTER(c_void_p), c_uint, POINTER(c_uint))
+    _shGetFileInfoPath = winProto(
+        windll.shell32, "SHGetFileInfoW", c_size_t,
+        c_wchar_p, c_uint, POINTER(SHFILEINFO), c_uint, c_uint)
+    _shGetFileInfoPidl = winProto(
+        windll.shell32, "SHGetFileInfoW", c_size_t,
+        c_void_p, c_uint, POINTER(SHFILEINFO), c_uint, c_uint)
+    _ilFree = winProto(windll.shell32, "ILFree", None, c_void_p)
 
     def _renderHICON(hicon, size: int) -> QIcon:
         """将 HICON 绘制到 DIB Section 并返回 QIcon"""
@@ -879,10 +1406,7 @@ if sys.platform == "win32":
     def _getIconFromList(index: int, size: int) -> QIcon:
         """从系统图片列表中获取指定索引的高分辨率图标"""
         ppv = c_void_p()
-        SHGetImageList = windll.shell32.SHGetImageList
-        SHGetImageList.argtypes = [c_int, POINTER(IconGUID), POINTER(c_void_p)]
-        SHGetImageList.restype = HRESULT
-        hr = SHGetImageList(SHIL_JUMBO, byref(IID_IImageList), byref(ppv))
+        hr = _shGetImageList(SHIL_JUMBO, byref(IID_IImageList), byref(ppv))
         if hr != 0 or not ppv:
             return QIcon()
         image_list = ppv
@@ -918,7 +1442,7 @@ if sys.platform == "win32":
             return QIcon()
         if Path(file_path).suffix.lower() == ".msc":
             shinfo = SHFILEINFO()
-            result = windll.shell32.SHGetFileInfoW(
+            result = _shGetFileInfoPath(
                 file_path, 0, byref(shinfo), sizeof(shinfo), SHGFI_SYSICONINDEX
             )
             if result != 0:
@@ -929,68 +1453,30 @@ if sys.platform == "win32":
     def getCLSIDIcon(clsid: str, size: int = 128) -> QIcon:
         """获取 CLSID 的高分辨率图标（带缓存），接受 shell:::{...} 格式"""
         # 通过 SHParseDisplayName 将 CLSID 路径解析为 PIDL
-        SHParseDisplayName = windll.shell32.SHParseDisplayName
-        SHParseDisplayName.argtypes = [c_wchar_p, c_void_p, POINTER(c_void_p), c_uint, POINTER(c_uint)]
-        SHParseDisplayName.restype = HRESULT
         pidl = c_void_p()
         try:
-            hr = SHParseDisplayName(clsid, None, byref(pidl), 0, None)
+            hr = _shParseDisplayName(clsid, None, byref(pidl), 0, None)
         except OSError:
             hr = -1
         if hr != 0 or not pidl:
             return QIcon()
         try:
-            # 用单独的 DLL 句柄避免 argtypes 冲突
-            _shell32 = windll.LoadLibrary("shell32.dll")
-            _SHGetInfo = _shell32.SHGetFileInfoW
-            _SHGetInfo.argtypes = [c_void_p, c_uint, POINTER(SHFILEINFO), c_uint, c_uint]
-            _SHGetInfo.restype = c_void_p
             SHGFI_PIDL = 0x8
             shinfo = SHFILEINFO()
-            result = _SHGetInfo(pidl, 0, byref(shinfo), sizeof(shinfo), SHGFI_PIDL | SHGFI_SYSICONINDEX)
+            result = _shGetFileInfoPidl(
+                pidl, 0, byref(shinfo), sizeof(shinfo), SHGFI_PIDL | SHGFI_SYSICONINDEX)
             if result == 0:
                 return QIcon()
             icon = _getIconFromList(shinfo.iIcon, size)
         finally:
-            ILFree = windll.shell32.ILFree
-            ILFree.argtypes = [c_void_p]
-            ILFree.restype = None
-            ILFree(pidl)
+            _ilFree(pidl)
         return icon
-
-    class GUID(Structure):
-        """COM GUID，按 Windows 的小端内存布局保存。"""
-        _fields_ = [
-            ("Data1", c_uint32),
-            ("Data2", c_uint16),
-            ("Data3", c_uint16),
-            ("Data4", c_byte * 8),
-        ]
-
-        @classmethod
-        def fromText(cls, text):
-            import uuid
-            return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
 
     CLSID_FILE_OPERATION = GUID.fromText("3AD05575-8857-4850-9277-11B85BDB8E09")
     IID_IFILE_OPERATION = GUID.fromText("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8")
     IID_ISHELL_ITEM = GUID.fromText("43826D1E-E718-42EE-BC55-A1E261C37BFE")
     IID_UNKNOWN = GUID.fromText("00000000-0000-0000-C000-000000000046")
     IID_FILE_SINK = GUID.fromText("04B0F1A7-9490-44BC-96E1-2F329016607D")
-
-    # 这些函数返回 HRESULT，必须显式声明类型，避免 64 位下返回值或指针被按 32 位截断。
-    windll.ole32.CoInitializeEx.argtypes = [c_void_p, c_uint32]
-    windll.ole32.CoInitializeEx.restype = HRESULT
-    windll.ole32.CoUninitialize.argtypes = []
-    windll.ole32.CoUninitialize.restype = None
-    windll.ole32.CoCreateInstance.argtypes = [
-        POINTER(GUID), c_void_p, c_uint32, POINTER(GUID), POINTER(c_void_p),
-    ]
-    windll.ole32.CoCreateInstance.restype = HRESULT
-    windll.shell32.SHCreateItemFromParsingName.argtypes = [
-        c_wchar_p, c_void_p, POINTER(GUID), POINTER(c_void_p),
-    ]
-    windll.shell32.SHCreateItemFromParsingName.restype = HRESULT
 
     def _callCom(ptr, index, argTypes, resultType, *args):
         """按虚表序号调用 COM 方法，接口指针统一以 c_void_p 传入。"""
@@ -1101,7 +1587,7 @@ if sys.platform == "win32":
                 logger.info(f"移动到回收站的路径不存在: {fullPath}")
                 return False
 
-            hr = windll.ole32.CoInitializeEx(None, 0x2 | 0x4)
+            hr = _coInitializeEx(None, 0x2 | 0x4)
             if hr not in (0, 1):
                 logger.error(f"{fullPath} 移动到回收站失败，COM 初始化失败: 0x{hr & 0xffffffff:08X}")
                 return False
@@ -1110,14 +1596,14 @@ if sys.platform == "win32":
             sinkPtr, sinkState, sinkKeepAlive = _makeRecycleSink()
             cookie = c_uint32(0)
             try:
-                hr = windll.ole32.CoCreateInstance(
+                hr = _coCreateInstance(
                     byref(CLSID_FILE_OPERATION), None, 0x17,
                     byref(IID_IFILE_OPERATION), byref(fileOp),
                 )
                 if hr != 0 or not fileOp.value:
                     logger.error(f"{fullPath} 移动到回收站失败，创建文件操作对象失败: 0x{hr & 0xffffffff:08X}")
                     return False
-                hr = windll.shell32.SHCreateItemFromParsingName(
+                hr = _shCreateItem(
                     fullPath, None, byref(IID_ISHELL_ITEM), byref(item),
                 )
                 if hr != 0 or not item.value:
@@ -1172,7 +1658,7 @@ if sys.platform == "win32":
                     _callCom(fileOp, 4, [c_uint32], HRESULT, cookie.value)
                 _releaseCom(item)
                 _releaseCom(fileOp)
-                windll.ole32.CoUninitialize()
+                _coUninitialize()
         except Exception:
             logger.exception(f"{fullPath or path} 移动到回收站失败")
             return False
@@ -1288,9 +1774,13 @@ elif sys.platform == "linux":
         # Wayland 上没有任何 API 能让应用未经用户交互强制抢焦点，故留空
         pass
 
-    def explorerFolder():
-        """非 Windows 暂不实现文件管理器目录获取，恒返回 None（各发行版文件管理器接口不统一）"""
-        return None
+    def explorerFolder(callback):
+        """非 Windows 暂不实现文件管理器目录获取，直接回调 None"""
+        callback(None)
+
+    def explorerSelected(callback):
+        """非 Windows 暂不实现文件管理器选中项获取，直接回调空字符串"""
+        callback("")
 
     def isKeyDown(vk: int) -> bool:
         """查询虚拟键码是否处于物理按下状态（非 Windows 恒返回 False）"""
@@ -1470,9 +1960,13 @@ elif sys.platform == "darwin":
         """查询虚拟键码是否处于物理按下状态（非 Windows 恒返回 False）"""
         return False
 
-    def explorerFolder():
-        """非 Windows 暂不实现文件管理器目录获取，恒返回 None（各发行版文件管理器接口不统一）"""
-        return None
+    def explorerFolder(callback):
+        """非 Windows 暂不实现文件管理器目录获取，直接回调 None"""
+        callback(None)
+
+    def explorerSelected(callback):
+        """非 Windows 暂不实现文件管理器选中项获取，直接回调空字符串"""
+        callback("")
 
     def setAutoStart(enabled: bool) -> bool:
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"com.{APP_NAME.lower()}.plist"

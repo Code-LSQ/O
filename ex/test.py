@@ -3076,6 +3076,57 @@ class TestCompileCheck(unittest.TestCase):
         self.assertFalse(errors, f"{len(errors)} 个源码文件存在语法错误")
 
 
+class TestCtypesPrototypes(unittest.TestCase):
+    """防止重新给 windll 缓存的共享函数对象直接设置 argtypes/restype
+
+    windll 会缓存函数对象，原地声明原型会影响全进程所有调用点；src/system.py 已统一改成
+    通过 winProto 生成独立原型。这里只检查 Windows 分支，macOS 的 objc CDLL 是局部实例，
+    不在该规则范围内。
+    """
+
+    def testNoSharedPrototypes(self):
+        """Windows 分支中不允许出现 argtypes/restype 赋值"""
+        path = Path(_project) / "src" / "system.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        offenders = []
+
+        def isWin32Branch(node):
+            if not isinstance(node, ast.If):
+                return False
+            cond = node.test
+            return (
+                isinstance(cond, ast.Compare)
+                and isinstance(cond.left, ast.Attribute)
+                and isinstance(cond.left.value, ast.Name)
+                and cond.left.value.id == "sys"
+                and cond.left.attr == "platform"
+                and any(isinstance(item, ast.Constant) and item.value == "win32"
+                        for item in cond.comparators)
+            )
+
+        def collectAssignments(statements):
+            for statement in statements:
+                for node in ast.walk(statement):
+                    if isinstance(node, ast.Assign):
+                        targets = node.targets
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        targets = [node.target]
+                    else:
+                        continue
+                    for target in targets:
+                        if isinstance(target, ast.Attribute) and target.attr in ("argtypes", "restype"):
+                            offenders.append(f"{path.name}:{target.lineno}: {target.attr}")
+
+        for node in tree.body:
+            if isWin32Branch(node):
+                collectAssignments(node.body)
+
+        self.assertFalse(
+            offenders,
+            "禁止直接设置 windll 共享函数原型，请改用 winProto: " + ", ".join(offenders),
+        )
+
+
 # CLI + 测试编排
 
 
@@ -3251,6 +3302,7 @@ _register(
     "compile",
     [
         TestCompileCheck,
+        TestCtypesPrototypes,
     ],
     "语法检查 (compile 全部源码，可指定文件或目录)",
     takes_target=True,

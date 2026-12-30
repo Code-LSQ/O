@@ -9,10 +9,11 @@ from socketserver import ThreadingMixIn
 
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit, QTextEdit, QWidget, QFrame, QCheckBox
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QTextCursor
 
-from src.api import logger, getFilePath, messageBox
+from src.api import logger, getFilePath, messageBox, tr
 from src.plugin import PluginBase
+from src.system import openFile
 
 PluginLib = ["http.server"]
 
@@ -97,23 +98,44 @@ class HTTPTool:
             self.server = None
 
     def startServer(self):
-        """启动 HTTP 服务器（新线程）"""
+        """启动 HTTP 服务器（新线程）；未配置共享文件夹时不启动"""
         if self.running and self.server:
-            return
+            return True
 
-        self.shared_folder = os.path.abspath(self.settings.get("shared_folder", "")) or ""
-        if self.shared_folder and not os.path.exists(self.shared_folder):
-            os.makedirs(self.shared_folder, exist_ok=True)
+        shared_folder = str(self.settings.get("shared_folder", "")).strip()
+        if not shared_folder:
+            logger.warning("未配置共享文件夹，未启动 HTTP 服务")
+            self.shared_folder = ""
+            self.running = False
+            return False
+        self.shared_folder = os.path.abspath(shared_folder)
+        if not os.path.isdir(self.shared_folder):
+            try:
+                os.makedirs(self.shared_folder, exist_ok=True)
+            except Exception:
+                logger.exception(f"创建共享文件夹失败: {self.shared_folder}")
+                self.running = False
+                return False
+        if not os.path.isdir(self.shared_folder):
+            logger.warning(f"共享路径不是文件夹: {self.shared_folder}")
+            self.running = False
+            return False
 
-        upload_folder = self.settings.get("upload_folder", "")
+        upload_folder = str(self.settings.get("upload_folder", "")).strip()
         self.upload_folder = os.path.abspath(upload_folder) if upload_folder else ""
-        if self.upload_folder and not os.path.exists(self.upload_folder):
-            os.makedirs(self.upload_folder, exist_ok=True)
+        if self.upload_folder and not os.path.isdir(self.upload_folder):
+            try:
+                os.makedirs(self.upload_folder, exist_ok=True)
+            except Exception:
+                logger.exception(f"创建上传文件夹失败: {self.upload_folder}")
+                self.running = False
+                return False
 
         self._server_shutdown.clear()
         self.running = True
         self.server_thread = threading.Thread(target=self._runServer, daemon=True)
         self.server_thread.start()
+        return True
 
     def _runServer(self):
         """服务器线程入口：创建 ThreadedHTTPServer 并启动"""
@@ -638,14 +660,14 @@ class HTTPDialog(QDialog):
     def __init__(self, parent, tool: HTTPTool):
         super().__init__(parent)
         self.tool = tool
+        self._last_recv_data = None
         self.setWindowTitle("局域网通信")
         self.setMinimumSize(600, 500)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.Dialog)
         self._initUI()
-        self._updateStatus()
-        if not self.tool.running:
+        if not self.tool.running and str(self.tool.settings.get("shared_folder", "")).strip():
             self.tool.startServer()
-            self._updateStatus()
+        self._updateStatus()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -693,6 +715,10 @@ class HTTPDialog(QDialog):
         folder_btn = QPushButton("选择")
         folder_btn.clicked.connect(lambda: getFilePath(self, "选择共享文件夹", "", "dir", self.folder_edit))
         folder_layout.addWidget(folder_btn)
+        folder_open_btn = QPushButton(tr("打开"))
+        folder_open_btn.setToolTip(tr("在文件资源管理器中打开"))
+        folder_open_btn.clicked.connect(lambda: self._openFolder(self.folder_edit))
+        folder_layout.addWidget(folder_open_btn)
         info_layout.addLayout(folder_layout)
 
         upload_folder_layout = QHBoxLayout()
@@ -704,6 +730,10 @@ class HTTPDialog(QDialog):
         upload_folder_btn = QPushButton("选择")
         upload_folder_btn.clicked.connect(lambda: getFilePath(self, "选择上传文件夹", "", "dir", self.upload_folder_edit))
         upload_folder_layout.addWidget(upload_folder_btn)
+        upload_open_btn = QPushButton(tr("打开"))
+        upload_open_btn.setToolTip(tr("在文件资源管理器中打开"))
+        upload_open_btn.clicked.connect(lambda: self._openFolder(self.upload_folder_edit))
+        upload_folder_layout.addWidget(upload_open_btn)
         info_layout.addLayout(upload_folder_layout)
 
         content_layout.addLayout(info_layout)
@@ -751,13 +781,9 @@ class HTTPDialog(QDialog):
         bottom_bar.setObjectName("bottom_bar")
         bottom_layout = QHBoxLayout(bottom_bar)
 
-        self.start_btn = QPushButton("启动服务")
+        self.start_btn = QPushButton(tr("启动服务"))
         self.start_btn.clicked.connect(self._toggleServer)
         bottom_layout.addWidget(self.start_btn)
-
-        self.status_label = QLabel("未启动")
-        self.status_label.setStyleSheet("color: #666;")
-        bottom_layout.addWidget(self.status_label)
 
         bottom_layout.addStretch()
 
@@ -784,30 +810,66 @@ class HTTPDialog(QDialog):
         with self.tool._data_lock:
             if hasattr(self.tool, 'received_data'):
                 self.tool.received_data.clear()
+        self._last_recv_data = []
         self.recv_edit.clear()
 
     def _updateRecvData(self):
-        """定时刷新接收数据显示"""
+        """仅在接收数据变化时刷新，并尽量保留选区、光标和滚动位置"""
         with self.tool._data_lock:
-            new_data = self.tool.received_data[-10:] if hasattr(self.tool, 'received_data') else []
-            new_text = "\n".join(new_data)
-            if new_text != self.recv_edit.toPlainText():
-                self.recv_edit.setPlainText(new_text)
+            new_data = list(self.tool.received_data[-10:]) if hasattr(self.tool, 'received_data') else []
+        if new_data == self._last_recv_data:
+            return
+        self._last_recv_data = new_data
+
+        # 保存选择与滚动位置：新消息到达时不应把用户正在复制的选区清掉
+        cursor = self.recv_edit.textCursor()
+        position = cursor.position()
+        anchor = cursor.anchor()
+        scroll = self.recv_edit.verticalScrollBar().value()
+        self.recv_edit.setPlainText("\n".join(new_data))
+
+        max_pos = max(0, self.recv_edit.document().characterCount() - 1)
+        cursor = self.recv_edit.textCursor()
+        cursor.setPosition(min(anchor, max_pos))
+        cursor.setPosition(min(position, max_pos), QTextCursor.MoveMode.KeepAnchor)
+        self.recv_edit.setTextCursor(cursor)
+        self.recv_edit.verticalScrollBar().setValue(scroll)
 
     def _openBrowser(self):
         """用系统默认浏览器打开 HTTP 服务页面"""
+        if not self.folder_edit.text().strip():
+            messageBox(self, tr("提示"), tr("请先选择共享文件夹"), 1)
+            return
+        if not self.tool.running:
+            messageBox(self, tr("提示"), tr("请先启动服务"), 1)
+            return
         port = self.port_edit.text().strip() or self.tool.settings.get("port", 8000)
         webbrowser.open(f"http://{self.tool.local_ip}:{port}/")
+
+    def _openFolder(self, edit):
+        """在文件资源管理器中打开输入框对应的文件夹"""
+        folder = edit.text().strip()
+        if not folder:
+            messageBox(self, tr("提示"), tr("请先选择文件夹"), 1)
+            return
+        if not os.path.isdir(folder):
+            messageBox(self, tr("警告"), tr("文件夹不存在"), 1)
+            return
+        openFile(folder)
 
     def _toggleServer(self):
         """切换服务器启动 / 停止状态"""
         if self.tool.running:
             self.tool.stopServer()
-            self.start_btn.setText("启动服务")
-            self.status_label.setText("已停止")
+            self._updateStatus()
         else:
             self._saveToSettings(self.tool.settings)
-            self.tool.startServer()
+            if not str(self.tool.settings.get("shared_folder", "")).strip():
+                messageBox(self, tr("警告"), tr("请先选择共享文件夹"), 1)
+                self._updateStatus()
+                return
+            if not self.tool.startServer():
+                messageBox(self, tr("错误"), tr("启动服务失败，请检查共享文件夹"), 1)
             self._updateStatus()
 
     def _saveToSettings(self, settings: dict):
@@ -822,10 +884,7 @@ class HTTPDialog(QDialog):
         settings["background_run"] = self.background_check.isChecked()
 
     def _updateStatus(self):
-        if self.tool.running:
-            self.start_btn.setText("停止服务")
-            port = self.tool.settings.get("port", 8000)
-            self.status_label.setText(f"运行中: {self.tool.local_ip}:{port}")
+        self.start_btn.setText(tr("停止服务") if self.tool.running else tr("启动服务"))
 
     def closeEvent(self, event):
         self._saveToSettings(self.tool.settings)

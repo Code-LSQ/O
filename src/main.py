@@ -1713,7 +1713,7 @@ class MainWindow(WindowControl, QMainWindow):
                 process_str = tool.get("process", "").strip()
 
                 if info["type"] == "预设":
-                    self.runPreset(tool)
+                    self.runPreset(tool, env_vars)
                 elif info["type"] == "文件" and Path(info["path"]).suffix.lower() == '.exe' and (service_str or process_str):
                     if notify:
                         self._runService(tool, info, service_str, process_str, env_vars, operation)
@@ -1838,16 +1838,21 @@ class MainWindow(WindowControl, QMainWindow):
         from src.update import UpdateDialog
         UpdateDialog.checkAndUpdate(self)
 
-    def runPreset(self, tool: dict):
+    def runPreset(self, tool: dict, env_vars=None):
         """运行预设工具"""
         path = tool.get("path") or ""
         
         if path == "Terminal":
             cwd = tool.get("cwd", "")
-            if not cwd:
-                # 未配置工作目录时跟随资源管理器当前文件夹，取不到再回落到用户主目录
-                cwd = explorerFolder() or os.path.expanduser("~")
-            openTerminal(cwd)
+            if cwd:
+                openTerminal(cwd)
+                return
+            # 未配置工作目录时异步跟随资源管理器当前文件夹，取不到再回落到用户主目录；回调时重新使用注入的临时环境变量
+            def openInFolder(folder):
+                with env.tempEnv(env_vars or {}):
+                    openTerminal(folder or os.path.expanduser("~"))
+
+            explorerFolder(openInFolder)
             return
         
         func_act = {
